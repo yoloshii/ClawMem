@@ -4,7 +4,7 @@
  * `stop-worker.ts`), so the report cannot disagree with the worker. Each fragment is parenthesized and says what it binds.
  */
 
-/** `stop_retries` rows the replay may claim — due, or claimed by a processor whose lease expired. Binds `now` twice. */
+/** `stop_retries` (and `judge_retries`) rows a retry may claim — due, or claimed by a processor whose lease expired. Binds `now` twice. */
 export const RETRY_DUE_SQL = "((state = 'queued' AND next_retry_at <= ?) OR (state = 'claimed' AND lease_expires_at < ?))";
 /** When a `stop_retries` row that is not due yet becomes claimable. */
 export const RETRY_DUE_AT_SQL = "CASE state WHEN 'queued' THEN next_retry_at WHEN 'claimed' THEN lease_expires_at END";

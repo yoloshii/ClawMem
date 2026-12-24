@@ -17,6 +17,7 @@ import {
   insertJudgeRunBestEffort,
   pruneJudgeRuns,
   judgeAuditCounts,
+  recentJudgeFailures,
   sha256Hex,
   JUDGE_HEAD_MAX,
 } from "../../src/judge-audit.ts";
@@ -102,6 +103,27 @@ describe("judge_runs / judge_events schema", () => {
     const counts = judgeAuditCounts(store.db);
     expect(counts.runs).toBe(0);
     expect(counts.events).toBe(0);
+  });
+});
+
+describe("recentJudgeFailures", () => {
+  test("counts one judge's calls about new decisions in the last 7 days; runs without a call are not calls", () => {
+    const cli = { lane: "claude-cli", model: "m-1" } as const;
+    for (let i = 0; i < 3; i++) mkRun({ ...cli, outcome: "timeout" });
+    mkRun({ ...cli, outcome: "parse_reject" });
+    mkRun({ ...cli, model: "m-1-20260101" });                                  // the endpoint's dated name
+    mkRun({ ...cli, model: "m-1-2026-01-01", consumer: "decision-extractor" });
+    for (const other of ["m-1-mini", "m-1-4096-instruct"]) mkRun({ ...cli, model: other, outcome: "timeout" });   // other models with the same start
+    mkRun({ ...cli, outcome: "skipped_budget" });                              // no call was made
+    mkRun({ ...cli, consumer: "merge-phase2", outcome: "timeout" });           // falls back to its heuristic
+    mkRun({ ...cli, endpoint: "http://other", outcome: "timeout" });
+    mkRun({ lane: "anthropic", model: "m-1", outcome: "timeout" });
+    const old = mkRun({ ...cli, outcome: "timeout" });
+    store.db.prepare(`UPDATE judge_runs SET ts = datetime('now', '-8 days') WHERE id = ?`).run(old);
+    expect(recentJudgeFailures(store.db, { ...cli, endpoint: null })).toEqual({
+      calls: 6, failed: 4, byOutcome: [["timeout", 3], ["parse_reject", 1]],
+    });
+    expect(recentJudgeFailures(store.db, { ...cli, model: "absent", endpoint: null })).toEqual({ calls: 0, failed: 0, byOutcome: [] });
   });
 });
 

@@ -914,6 +914,18 @@ export function formatObservation(obs: Observation, dateStr: string, sessionId: 
 // Observation persistence
 // =============================================================================
 
+function observationFile(obs: Observation, sessionId: string, dateStr: string): { body: string; hash: string; path: string } {
+  const { body, hash } = normalizedContent(formatObservation(obs, dateStr, sessionId));
+  return { body, hash, path: `observations/${dateStr}-${sessionId.slice(0, 8)}-${obs.type}-${hash.slice(0, 8)}.md` };
+}
+
+/** The active document that already holds this very observation, if one does: a repeat is not stored again. */
+export function storedObservationId(store: Store, obs: Observation, sessionId: string, dateStr: string): number | null {
+  const { hash, path } = observationFile(obs, sessionId, dateStr);
+  const doc = store.findActiveDocument("_clawmem", path);
+  return doc && doc.hash === hash ? doc.id : null;
+}
+
 /**
  * Persist a single observation as a `_clawmem` document and return an
  * `ObservationWithDoc` for downstream consumers (causal inference + SPO
@@ -937,8 +949,7 @@ export function persistObservationDoc(
   dateStr: string,
   timestamp: string
 ): ObservationWithDoc | null {
-  const { body: obsBody, hash: obsHash } = normalizedContent(formatObservation(obs, dateStr, sessionId));
-  const obsPath = `observations/${dateStr}-${sessionId.slice(0, 8)}-${obs.type}-${obsHash.slice(0, 8)}.md`;
+  const { body: obsBody, hash: obsHash, path: obsPath } = observationFile(obs, sessionId, dateStr);
 
   store.insertContent(obsHash, obsBody, timestamp);
   try {

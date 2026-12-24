@@ -74,7 +74,7 @@ describe("resolveJudgeConfig state machine", () => {
     const r = resolveJudgeConfig({ CLAWMEM_JUDGE_PROVIDER: "anthropic", ANTHROPIC_API_KEY: "sk-test" });
     expect(r.kind).toBe("ok");
     if (r.kind !== "ok") return;
-    expect(r.config.model).toBe("claude-haiku-4-5");
+    expect(r.config.model).toBe("claude-sonnet-5-6");
     expect(r.config.endpoint).toBe("https://api.anthropic.com");
     expect(r.config.structured).toBe(true); // default ON for anthropic
   });
@@ -84,6 +84,8 @@ describe("resolveJudgeConfig state machine", () => {
     expect(missing.kind).toBe("invalid");
     const present = resolveJudgeConfig({ CLAWMEM_JUDGE_PROVIDER: "claude-cli" }, { which: () => "/usr/bin/claude" });
     expect(present.kind).toBe("ok");
+    // Haiku 4.5 ran past the lane's 20 s limit on real batches: the default must not go back to it.
+    if (present.kind === "ok") expect(present.config.model).toBe("claude-sonnet-5-6");
   });
 });
 
@@ -222,7 +224,7 @@ describe("anthropic lane wire (§J3)", () => {
     return res.judge;
   }
 
-  test("body has system top-level, ONE user message, max_tokens 1600, and NO temperature/thinking", async () => {
+  test("body has system top-level, ONE user message, max_tokens 4096, and NO temperature/thinking", async () => {
     let body: Record<string, unknown> | null = null;
     let headers: Record<string, string> | null = null;
     const judge = anthropicJudge((async (_url: unknown, init?: RequestInit) => {
@@ -234,7 +236,7 @@ describe("anthropic lane wire (§J3)", () => {
     expect(r.ok).toBe(true);
     expect(body!.system).toBe("sys");
     expect(body!.messages).toEqual([{ role: "user", content: "usr" }]);
-    expect(body!.max_tokens).toBe(1600);
+    expect(body!.max_tokens).toBe(4096);
     expect("temperature" in body!).toBe(false);
     expect("thinking" in body!).toBe(false);
     expect(headers!["x-api-key"]).toBe("sk-test");

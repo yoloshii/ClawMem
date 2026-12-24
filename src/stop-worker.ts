@@ -26,7 +26,7 @@ import { attributeTranscript, applyMirrorSlices, countDueMirrors } from "./stop-
 import { replayDueRetries, DECISION_HOOK } from "./stop-extract.ts";
 import { observerCallMeanMs } from "./observer.ts";
 import { sweepCheckpoints } from "./stop-checkpoint.ts";
-import { rejudgeDeferred } from "./stop-judge.ts";
+import { rejudgeDeferred, retryUnansweredCalls } from "./stop-judge.ts";
 import { drainCausalMarkers } from "./stop-causal.ts";
 import { runHandoffDigests, renderHandoffDoc, HANDOFF_HOOK } from "./stop-handoff.ts";
 import { readStopCursor } from "./stop-cursor.ts";
@@ -48,9 +48,10 @@ export type TickLimits = {
   renders: number;
   replays: number;
   rejudges: number;
+  judgeRetries: number;
   causal: number;
 };
-const DEFAULT_LIMITS: TickLimits = { transcripts: 50, mirrors: 100, renders: 20, replays: 3, rejudges: 10, causal: 5 };
+const DEFAULT_LIMITS: TickLimits = { transcripts: 50, mirrors: 100, renders: 20, replays: 3, rejudges: 10, judgeRetries: 3, causal: 5 };
 
 export type TickReport = {
   attributed: number;
@@ -312,6 +313,8 @@ export async function runStopWorkerTick(
   });
   await stepAsync(report, "rejudge", async () => { report.rejudged += await rejudgeDeferred(general, deadline, { limit: limits.rejudges }); });
   await stepAsync(report, "causal", async () => { report.causal += await drainCausalMarkers(general, llm, { deadline, limit: limits.causal }); });
+  // After the causal step, which gives a marker up when it finds no time left: a judge retry can wait for the next tick.
+  await stepAsync(report, "judge-retries", async () => { report.rejudged += await retryUnansweredCalls(general, deadline, { limit: limits.judgeRetries }); });
   // v0.41.2: observer checkpoints nothing can resume any more (orphans only — design §1.4).
   step(report, "checkpoint-sweep", () => {
     const swept = sweepCheckpoints(db, nowMs);
@@ -430,6 +433,10 @@ export function stopQueueNextDue(db: Database, opts?: { quietMs?: number; vaults
     `SELECT SUM(CASE WHEN ${REJUDGE_DUE_SQL} THEN 1 ELSE 0 END) AS n, MIN(CASE WHEN NOT ${REJUDGE_DUE_SQL} THEN next_retry_at END) AS next_at
      FROM judge_deferred WHERE state = 'queued'`
   ).get(now, now) as Due));
+  parts.push(!has("judge_retries") ? "judge calls to repeat —" : line("judge calls to repeat", db.prepare(
+    `SELECT SUM(CASE WHEN ${RETRY_DUE_SQL} THEN 1 ELSE 0 END) AS n, MIN(CASE WHEN NOT ${RETRY_DUE_SQL} THEN ${RETRY_DUE_AT_SQL} END) AS next_at
+     FROM judge_retries WHERE state IN ('queued', 'claimed')`
+  ).get(now, now, now, now) as Due));
   if (!has("causal_due")) parts.push("causal steps —");
   else if (resolveCausalWriterMode() === "off") {
     // The causal step runs only with the writer on: its markers wait (doctor reports them).

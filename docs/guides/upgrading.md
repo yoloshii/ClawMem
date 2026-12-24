@@ -1,6 +1,6 @@
 # Upgrading ClawMem
 
-Guide for upgrading between released versions. Current: **v0.43.8**.
+Guide for upgrading between released versions. Current: **v0.43.9**.
 
 ClawMem upgrades are designed to be drop-in: pull the new version, restart any long-lived processes, and the SQLite schema auto-migrates on first open. This guide documents per-version specifics for upgrades that have additional considerations beyond the quick path below.
 
@@ -59,6 +59,24 @@ docker compose up -d reranker                      # /v1/rerank on :8090
 **Already on the sidecar?** It stays correct, and nothing requires a change. The Q8_0 GGUF frees about 3 GB of VRAM, is somewhat slower per document, and ranked like the sidecar in a side-by-side comparison ([measurements](inference-services.md#zerank-2-reranker-the-q8_0-gguf-or-the-bf16-sidecar)). To switch, stop the sidecar (`docker compose stop reranker`; its `unless-stopped` policy keeps it down across reboots), start the GGUF on `:8090`, and run `clawmem rerank-health`.
 
 `CLAWMEM_RERANK_URL` already points at `:8090`, so nothing else changes. **zembed-1** (embedding) and **qwen3-reranker-0.6B** (default reranker) are unaffected. See [`extras/rerankers/zerank-2-seq/`](../../extras/rerankers/zerank-2-seq/) for details. zerank-2 has been Apache-2.0 since 2026-07-24, so commercial use is allowed.
+
+---
+
+## v0.43.9: the contradiction judge answers in time, and a failed call is repeated
+
+Only for vaults with a contradiction judge configured (`CLAWMEM_JUDGE_*`). The first open adds one table
+(`judge_retries`); no step is needed, and an older ClawMem that shares the vault ignores it.
+
+- **The default judge model of the `anthropic` and `claude-cli` lanes is now `claude-sonnet-5-6`.** It costs about twice
+  as much per token as `claude-haiku-4-5`: roughly $0.01 per evaluation on the API, or your subscription's Sonnet
+  allowance on `claude-cli`. If you set `CLAWMEM_JUDGE_MODEL=claude-haiku-4-5` yourself, remove it.
+- **Expect more confidence erosion than before.** If your judge ran on `claude-cli`, most checks of new decisions
+  timed out; they now complete, so older decisions that a new one contradicts lose rank as documented. If you
+  calibrated [contradiction invalidation](contradiction-invalidation.md) on the old model, repeat it before arming.
+- **Failed calls are repeated by `clawmem watch`.** Restart the watcher after the upgrade, with the same `CLAWMEM_JUDGE_*`
+  environment as the hooks. Without a watcher, run `clawmem repair stop-queue --run` when `clawmem doctor` lists judge
+  calls to repeat.
+- Checks dropped before the upgrade are not repeated.
 
 ---
 

@@ -94,7 +94,7 @@ import { sessionBootstrap } from "./hooks/session-bootstrap.ts";
 import { decisionExtractor, unwrapContradictionArray, admitContradictionEntries } from "./hooks/decision-extractor.ts";
 import { resolveJudge, buildContradictionPrompt, extractJudgeJson, JUDGE_VERDICT_SCHEMA } from "./judge.ts";
 import { evaluateMergeContradiction, isActionableContradiction, resolveContradictionPolicy } from "./merge-guards.ts";
-import { judgeAuditCounts } from "./judge-audit.ts";
+import { judgeAuditCounts, recentJudgeFailures } from "./judge-audit.ts";
 import { handoffGenerator } from "./hooks/handoff-generator.ts";
 import { SESSION_END_BUSY_TIMEOUT_MS, SESSION_END_DEADLINE_MS } from "./stop-handoff.ts";
 import { feedbackLoop } from "./hooks/feedback-loop.ts";
@@ -4044,7 +4044,7 @@ async function cmdDoctor(args: string[] = []) {
       else console.log(`${c.yellow}!${c.reset} Stop pipeline: counter recompute pending — 'clawmem watch' runs it once at start (or run 'clawmem repair counters --apply')`);
       const queues: [string, import("./stop-health.ts").QueueHealth][] = [
         ["quarantined ranges", h.stopRetries], ["pending feedback turns", h.feedbackPending],
-        ["deferred judge verdicts", h.judgeDeferred], ["handoff renders", h.handoffRenders],
+        ["deferred judge verdicts", h.judgeDeferred], ["judge calls to repeat", h.judgeRetries], ["handoff renders", h.handoffRenders],
       ];
       const stale = queues.filter(([, q]) => isStale(q));
       const depths = queues.map(([n, q]) => `${n} ${q.count}`).join(", ");
@@ -4054,6 +4054,7 @@ async function cmdDoctor(args: string[] = []) {
         console.log(`${c.green}✓${c.reset} Stop pipeline queues: ${depths}`);
       }
       if (h.unavailableRanges > 0) console.log(`${c.dim}   ${h.unavailableRanges} quarantined range(s) unavailable (their bytes changed) — dismiss with: clawmem repair stop-queue --dismiss <id>${c.reset}`);
+      if (h.judgeAbandoned > 0) console.log(`${c.dim}   ${h.judgeAbandoned} contradiction check(s) given up in the last 30 days after repeated judge failures${c.reset}`);
       if (h.feedbackProvisional.count > 0) console.log(`${c.dim}   ${h.feedbackProvisional.count} feedback verdict(s) provisional — credited on a quiet transcript, final at the turn's end (a later turn, a Stop, the session's end); oldest ${h.feedbackProvisional.oldest!.slice(0, 16)}${c.reset}`);
       if (h.keylessPending > 0) console.log(`${c.dim}   ${h.keylessPending} feedback turn(s) wait for their OpenClaw transcript to be bound${c.reset}`);
       if (h.causalWaitingOff > 0) console.log(`${c.yellow}!${c.reset} Stop pipeline: ${h.causalWaitingOff} causal step(s) wait while CLAWMEM_CAUSAL_WRITER=off (they run when it is shadow/on; dismiss with: clawmem repair stop-queue --dismiss-causal)`);
@@ -4787,6 +4788,17 @@ async function cmdDoctor(args: string[] = []) {
       const s = getStore();
       const counts = judgeAuditCounts(s.db);
       console.log(`${c.dim}   judge audit: ${counts.runs} run(s), ${counts.events} event(s)${counts.oldestTs ? `, oldest ${counts.oldestTs}` : ""}${c.reset}`);
+      // The smoke test's pairs are short: a judge can pass it and still time out on real batches.
+      if (resolution.status === "ready") {
+        const d = resolution.judge.descriptor;
+        const f = recentJudgeFailures(s.db, d);
+        if (f.calls >= 10 && f.failed / f.calls >= 0.2) {
+          console.log(
+            `${c.yellow}!${c.reset} Contradiction judge: ${f.failed} of the ${f.calls} checks of new decisions sent to ${d.lane}/${d.model} in the last 7 days got no answer ` +
+            `(${f.byOutcome.map(([o, n]) => `${o} ${n}`).join(", ")}). 'clawmem watch' repeats them for about a day, then gives up — see docs/troubleshooting.md.`,
+          );
+        }
+      }
     } catch { /* audit tables absent on pre-0.29.0 vaults — non-fatal */ }
   } catch (err) {
     console.log(`${c.yellow}!${c.reset} Contradiction judge: could not probe (${(err as Error).message})`);
@@ -6265,7 +6277,7 @@ async function cmdRepair(args: string[]) {
     }
     const { stopPipelineHealth } = await import("./stop-health.ts");
     const h = stopPipelineHealth(s.db);
-    console.log(`quarantined ranges ${h.stopRetries.count} (unavailable ${h.unavailableRanges}) · feedback pending ${h.feedbackPending.count} (keyless ${h.keylessPending}), provisional ${h.feedbackProvisional.count} · judge deferred ${h.judgeDeferred.count} · handoff renders ${h.handoffRenders.count} · causal runnable ${h.causalRunnable}, waiting on mode off ${h.causalWaitingOff}`);
+    console.log(`quarantined ranges ${h.stopRetries.count} (unavailable ${h.unavailableRanges}) · feedback pending ${h.feedbackPending.count} (keyless ${h.keylessPending}), provisional ${h.feedbackProvisional.count} · judge deferred ${h.judgeDeferred.count}, to repeat ${h.judgeRetries.count} · handoff renders ${h.handoffRenders.count} · causal runnable ${h.causalRunnable}, waiting on mode off ${h.causalWaitingOff}`);
     return;
   }
   die("Usage: clawmem repair counters [--apply] [--restore <op>] [--remove-fence] [--force]\n       clawmem repair stop-queue [--retry-now <id[,id…]|held> [--limit N]] [--run] [--dismiss <id>] [--dismiss-causal]\n       clawmem repair entities [--vault <name>] [--apply [--expect <digest>]] [--restore <op>] [--json]");

@@ -24,7 +24,7 @@ import {
   type MonoDeadline,
 } from "./clock.ts";
 import { lastChanges, stopPipelineReady, nextRetryAt, RETRY_BACKOFF_MS } from "./stop-schema.ts";
-import { judgePhaseA, judgePhaseB, type JudgePrepared } from "./stop-judge.ts";
+import { judgePhaseA, judgePhaseB, queueUnansweredCall, factFingerprint, type JudgePrepared } from "./stop-judge.ts";
 import { insertCausalMarker } from "./stop-causal.ts";
 import { insertJudgeRunBestEffort } from "./judge-audit.ts";
 import { stopHostOf, transcriptKey } from "./stop-pairing.ts";
@@ -52,7 +52,7 @@ import { PERSIST_RESERVE_MS, CAUSAL_MIN_BUDGET_MS } from "./causal-writer.ts";
 import type { ObservationWithDoc } from "./amem.ts";
 import { RETRY_DUE_SQL } from "./stop-due.ts";
 import {
-  persistObservationDoc, insertObservationTriples, extractDecisions, extractAntipatterns, formatObservation,
+  persistObservationDoc, storedObservationId, insertObservationTriples, extractDecisions, extractAntipatterns, formatObservation,
 } from "./hooks/decision-extractor.ts";
 
 export const DECISION_HOOK = "decision-extractor";
@@ -415,7 +415,8 @@ type UnitOutcome =
 type PhaseAOut = {
   result: UnitOutcome;
   judged: JudgePrepared | null;
-  decisionFacts: { obs: Observation; fact: string }[];
+  /** Each distinct decision fact with the observations that state it. */
+  decisionFacts: { fact: string; obs: Observation[] }[];
   /** Messages the unit held that the observer could not see: T24's accumulator tail + the 100-message render cap. */
   dropped: number;
 };
@@ -704,8 +705,17 @@ async function phaseA(
   }
   if (result.status === "ok") result = { status: "ok", observations: groupEqualBodies(result.observations, p.sessionId) };
   // The contradiction judge for the range's decisions (D3): inference only; effects wait for Phase B.
-  const decisionFacts = (result.status === "ok" ? result.observations : [])
-    .filter(o => o.type === "decision").flatMap(o => o.facts.map(fact => ({ obs: o, fact })));
+  // Two observations of one range may state the same fact: it is judged once.
+  const byFact = new Map<string, { fact: string; obs: Observation[] }>();
+  for (const o of result.status === "ok" ? result.observations : []) {
+    if (o.type !== "decision") continue;
+    for (const fact of o.facts) {
+      const fp = factFingerprint(fact);
+      const known = byFact.get(fp);
+      if (known) known.obs.push(o); else byFact.set(fp, { fact, obs: [o] });
+    }
+  }
+  const decisionFacts = [...byFact.values()];
   let judged: JudgePrepared | null = null;
   if (decisionFacts.length > 0) {
     try {
@@ -733,8 +743,11 @@ function commitRangeEffects(
   const judged = p.a.judged;
   if (judged) {
     const docOf = new Map(persisted.map(x => [x.facts, x.docId] as const));
-    const factDocIds = p.a.decisionFacts.map(f => docOf.get(f.obs.facts) ?? null);
-    try {
+    const sources = p.a.decisionFacts.map(f => f.obs.flatMap(o =>
+      docOf.get(o.facts) ?? storedObservationId(store, o, p.sessionId, p.now.slice(0, 10)) ?? []));
+    const factDocIds = sources.map(ids => ids[0] ?? null);
+    if (judged.unanswered) queueUnansweredCall(store, judged, sources, p.sessionId);
+    else try {
       const j = judgePhaseB(store, judged, factDocIds, p.sessionId);
       if (j.contradictions > 0) console.error(`[decision-extractor] Found ${j.contradictions} contradiction(s) with prior decisions`);
     } catch (err) {

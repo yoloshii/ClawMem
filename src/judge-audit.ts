@@ -250,3 +250,25 @@ export function judgeAuditCounts(db: Database): { runs: number; events: number; 
   const oldest = (db.prepare(`SELECT MIN(ts) AS t FROM judge_runs`).get() as { t: string | null }).t;
   return { runs, events, oldestTs: oldest };
 }
+
+/** Outcomes of a judge call that brought no verdicts back. */
+const JUDGE_CALL_FAILURES = ["timeout", "aborted", "unavailable", "http", "config", "truncated", "parse_reject"];
+
+/**
+ * The last week's calls to one judge about new decisions, and those without an answer by outcome, most first. The merge
+ * checks are left out: they have a heuristic to fall back on. An endpoint may answer under a dated name of the model.
+ */
+export function recentJudgeFailures(
+  db: Database, judge: { lane: JudgeLane; model: string; endpoint: string | null },
+): { calls: number; failed: number; byOutcome: [string, number][] } {
+  const rows = db.prepare(
+    `SELECT outcome, COUNT(*) AS n FROM judge_runs
+     WHERE consumer = 'decision-extractor' AND lane = ? AND endpoint IS ? AND ts >= datetime('now', '-7 days')
+       AND (model = ? OR (substr(model, 1, length(?)) = ? AND (substr(model, length(?) + 1) GLOB '-20[0-9][0-9][0-9][0-9][0-9][0-9]'
+         OR substr(model, length(?) + 1) GLOB '-20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]')))
+     GROUP BY outcome ORDER BY n DESC, outcome`
+  ).all(judge.lane, judge.endpoint, judge.model, judge.model, judge.model, judge.model, judge.model) as { outcome: string; n: number }[];
+  const failures = rows.filter(r => JUDGE_CALL_FAILURES.includes(r.outcome));
+  const failed = failures.reduce((n, r) => n + r.n, 0);
+  return { calls: failed + (rows.find(r => r.outcome === "ok")?.n ?? 0), failed, byOutcome: failures.map(r => [r.outcome, r.n]) };
+}

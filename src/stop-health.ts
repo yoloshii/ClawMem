@@ -11,6 +11,8 @@ import { missingStopSchema } from "./stop-schema.ts";
 import { recomputeDone, graceExpiryProjection } from "./stop-repair.ts";
 import { antipatternBodiesPreserved } from "./stop-recover.ts";
 import { resolveCausalWriterMode } from "./causal-writer.ts";
+import { RETRY_DUE_AT_SQL } from "./stop-due.ts";
+import { JUDGE_ABANDONED_KEEP_MS } from "./stop-judge.ts";
 
 const HOUR_MS = 3_600_000;
 /** A queue item older than this is reported (the worker should have drained it). */
@@ -38,6 +40,10 @@ export type StopHealth = {
   feedbackProvisional: QueueHealth;
   keylessPending: number;
   judgeDeferred: QueueHealth;
+  /** Judge calls without an answer that wait for a retry; `oldest` is the earliest due time, so waiting out a backoff is not stale. */
+  judgeRetries: QueueHealth;
+  /** Such calls given up after their last retry, in the last 30 days. */
+  judgeAbandoned: number;
   handoffRenders: QueueHealth;
   causalRunnable: number;
   causalWaitingOff: number;
@@ -81,7 +87,7 @@ export function stopPipelineHealth(db: Database): StopHealth {
   const empty: QueueHealth = { count: 0, oldest: null };
   const h: StopHealth = {
     missing, legacyWriters: [], legacyWritersRecent: [], recomputeDone: false, bodiesPreserved: false, recoveredBodies: 0,
-    stopRetries: empty, unavailableRanges: 0, feedbackPending: empty, feedbackProvisional: empty, keylessPending: 0, judgeDeferred: empty,
+    stopRetries: empty, unavailableRanges: 0, feedbackPending: empty, feedbackProvisional: empty, keylessPending: 0, judgeDeferred: empty, judgeRetries: empty, judgeAbandoned: 0,
     handoffRenders: empty, causalRunnable: 0, causalWaitingOff: 0, causalStuck: 0, causalStale: 0, heldByClass: [], graceByWeek: [],
   };
   if (hasTable(db, "legacy_writer_log")) {
@@ -114,6 +120,9 @@ export function stopPipelineHealth(db: Database): StopHealth {
      WHERE f.state = 'pending' AND u.transcript_key IS NULL AND u.source_usage_id IS NULL`
   ).get() as { n: number }).n;
   h.judgeDeferred = queue(db, `SELECT COUNT(*) AS n, MIN(queued_at) AS oldest FROM judge_deferred WHERE state = 'queued'`);
+  h.judgeRetries = queue(db, `SELECT COUNT(*) AS n, MIN(${RETRY_DUE_AT_SQL}) AS oldest FROM judge_retries WHERE state IN ('queued', 'claimed')`);
+  h.judgeAbandoned = (db.prepare(`SELECT COUNT(*) AS n FROM judge_retries WHERE state = 'abandoned' AND next_retry_at >= ?`)
+    .get(new Date(epochMs(epochNow()) - JUDGE_ABANDONED_KEEP_MS).toISOString()) as { n: number }).n;
   h.handoffRenders = queue(db,
     `SELECT COUNT(*) AS n, MIN(created_at) AS oldest FROM session_docs WHERE kind = 'handoff' AND render_needed = 1`);
   const queued = (db.prepare(`SELECT COUNT(*) AS n FROM causal_due WHERE state IN ('queued', 'claimed')`).get() as { n: number }).n;

@@ -43,6 +43,7 @@ export const IDENTIFIER_COLUMNS: readonly IdentifierColumn[] = Object.freeze([
   ...plain("hermes_marks", "session_id", "transcript_key"),
   ...plain("hermes_scan", "session_id", "transcript_key"),
   ...plain("judge_deferred", "session_id"),
+  ...plain("judge_retries", "session_id"),
   ...plain("causal_due", "session_id", "transcript_key", "range_key", "run_key"),
   ...plain("causal_runs", "run_key", "session_id"),
   ...plain("causal_witness_sightings", "run_key"),

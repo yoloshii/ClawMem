@@ -66,7 +66,14 @@ export type JudgeDeps = {
 const ANTHROPIC_DEFAULT_URL = "https://api.anthropic.com";
 let noThinkNarrowingWarned = false;
 const ANTHROPIC_VERSION = "2023-06-01";
-const DEFAULT_CLAUDE_MODEL = "claude-haiku-4-5";
+/**
+ * Haiku 4.5 was the default through v0.43.8. Under `claude -p` it thinks for thousands of tokens on this prompt
+ * (23–85 s per call on real batches, past the 20 s limit), and without thinking it reports relations between unrelated
+ * items. Sonnet 5.6 answers the same batches in under 10 s, and its verdicts are the ones a larger model repeats.
+ */
+const DEFAULT_CLAUDE_MODEL = "claude-sonnet-5-6";
+/** Current Claude models think by default and that counts here. Reaching the cap is a truncation, a typed reject. */
+const ANTHROPIC_MAX_TOKENS = 4_096;
 /** Stop-lane hooks run on a ~30s budget — judge calls must fit well inside it. */
 const HTTP_TIMEOUT_MS = 15_000;
 const CLI_TIMEOUT_MS = 20_000;
@@ -288,10 +295,10 @@ function makeAnthropicLane(config: ResolvedConfig, deps: JudgeDeps): Judge {
     async judge(req, opts = {}) {
       // No temperature and no thinking param by design: Sonnet-5-class models
       // reject non-default sampling params, and adaptive thinking counts against
-      // max_tokens — 1600 is bounded headroom, truncation is a typed reject.
+      // max_tokens — the cap is bounded headroom, truncation is a typed reject.
       const body: Record<string, unknown> = {
         model: config.model,
-        max_tokens: 1600,
+        max_tokens: ANTHROPIC_MAX_TOKENS,
         system: req.system,
         messages: [{ role: "user", content: req.user }],
       };
@@ -486,11 +493,13 @@ export function extractJudgeJson(text: string): unknown | null {
   }
   const firstBracket = trimmed.indexOf("[");
   const lastBracket = trimmed.lastIndexOf("]");
-  if (firstBracket !== -1 && lastBracket > firstBracket) {
-    candidates.push(trimmed.slice(firstBracket, lastBracket + 1));
-  }
   const firstBrace = trimmed.indexOf("{");
   const lastBrace = trimmed.lastIndexOf("}");
+  // An object that opens before the array is its wrapper: when the wrapper does not parse, the reply was cut, and the
+  // array inside it may be a partial batch. The brace candidate below takes the complete wrapper.
+  if (firstBracket !== -1 && lastBracket > firstBracket && (firstBrace === -1 || firstBracket < firstBrace)) {
+    candidates.push(trimmed.slice(firstBracket, lastBracket + 1));
+  }
   // The brace candidate exists for prose-wrapped WRAPPER objects. When an array
   // literal opens before the object, the object is an ELEMENT of that (possibly
   // truncated) array — extracting it would resurrect a partial batch, the exact

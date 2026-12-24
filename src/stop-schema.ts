@@ -203,6 +203,18 @@ const TABLES_DDL: Record<string, string> = {
       state TEXT NOT NULL DEFAULT 'queued',
       PRIMARY KEY (fact_fp, old_doc_id)
     )`,
+  // v0.43.9: judge calls that brought no answer, one row per call, leased by their retry. An older ClawMem never reads it.
+  judge_retries: `CREATE TABLE IF NOT EXISTS judge_retries (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id TEXT NOT NULL,
+      payload TEXT NOT NULL,
+      queued_at TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      next_retry_at TEXT NOT NULL,
+      state TEXT NOT NULL DEFAULT 'queued',
+      claim_token TEXT,
+      lease_expires_at TEXT
+    )`,
   // D8: the judge's pair memory.
   judge_pair_verdicts: `CREATE TABLE IF NOT EXISTS judge_pair_verdicts (
       fact_fp TEXT NOT NULL,
@@ -261,6 +273,7 @@ const INDEXES = [
   `CREATE INDEX IF NOT EXISTS idx_stop_items_seq ON stop_items(session_id, transcript_key, kind, seq)`,
   `CREATE INDEX IF NOT EXISTS idx_causal_due_state ON causal_due(state, next_retry_at)`,
   `CREATE INDEX IF NOT EXISTS idx_judge_deferred_due ON judge_deferred(state, next_retry_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_judge_retries_due ON judge_retries(state, next_retry_at)`,
   `CREATE INDEX IF NOT EXISTS idx_counter_repair_log_op ON counter_repair_log(op_id)`,
 ];
 

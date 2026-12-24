@@ -4,6 +4,67 @@ For upgrade instructions (migration steps, opt-in features, verification command
 
 ---
 
+## v0.43.9 — the contradiction judge answers in time, and a call without an answer is repeated
+
+With a judge on the `claude-cli` lane, most checks of a new decision against older ones never finished. The lane's default
+model, `claude-haiku-4-5`, thinks for thousands of tokens on this prompt: 23 to 85 s per call on recorded decisions
+(5 of 5, with stock Claude Code settings), against a limit of 20 s. The timed-out check was written to the audit and forgotten,
+so two decisions that contradict each other could both keep their full rank. Nothing pointed at it: `clawmem doctor` tests the judge on
+two short sentences, which fit the limit, and an answer that found nothing related left no audit row, so the failure
+rate could not be read from the vault. With thinking off, which is how the `anthropic` lane calls it, the same model
+answers in time but reported relations between unrelated decisions (measured through `claude-cli`).
+
+### What changed
+
+- **Default judge model: `claude-sonnet-5-6`** on the `anthropic` and `claude-cli` lanes (`src/judge.ts`). On 32 recorded
+  batches (369 pairs) through `claude-cli`: 3.8 s median, 7.6 s at most; 7 of its 8 `update` or `contradiction` verdicts were
+  repeated by a larger model. It passes every gate of the judge evaluation suite (artifact added). `claude-haiku-5-5` was
+  measured too and not chosen: 6 of its 11 such verdicts were not repeated. The `anthropic` lane's reply cap goes from
+  1,600 to 4,096 tokens, because current models think by default and thinking counts against it. The `openai` lane is unchanged.
+- **A call without an answer is repeated** (`src/stop-judge.ts`). A timeout, an outage, a cut or unreadable reply, or a hook
+  budget spent between the lookup of the older documents and the call now queues the whole call in a new table,
+  `judge_retries`, in the transaction that stores the new decisions. `clawmem watch` (or `clawmem repair stop-queue --run`)
+  repeats it after 1 min, 5 min, 30 min, 2 h, 12 h and 12 h. Each repeat claims its row with a 60 s lease, and only the holder of the claim can
+  apply the answer. A failed one ends that pass, and after six the check is given up. A repeat starts only with
+  10 s of the worker's time left, and only in a process that has a judge configured; otherwise the call waits without
+  using up a try. A hook with no time left before the lookup still skips the check.
+- **A late answer cannot demote a newer decision.** A document rewritten since the first call is left out, also when it is
+  rewritten during the repeat: its content is later than the waiting facts. So is a fact whose observation was retired meanwhile.
+- **A verdict reaches only the document that was judged.** The effect addressed it by path, so a document that took over the path
+  during the call could be demoted instead.
+- **A fact stated twice in one batch is judged once.** Two observations of one turn with the same fact could each lower the older
+  decision.
+- **A reply cut inside its `{"result": …}` wrapper is refused.** Its inner list could be read as a complete answer.
+- **The audit records an answer with nothing to apply** (`outcome = 'ok'`, no entries), and names the configured model when an
+  OpenAI-compatible endpoint does not say which model answered.
+- **`clawmem doctor`** lists the calls that wait and the checks given up, and warns when a fifth or more of the last 7 days' checks of
+  new decisions (at least 10) got no answer, by cause.
+- **Tests:** `tests/unit/stop-judge.test.ts`, `tests/unit/judge.test.ts`, `tests/unit/judge-audit.test.ts`.
+- **Docs:** `docs/guides/inference-services.md`, `docs/troubleshooting.md`, `docs/guides/upgrading.md`,
+  `docs/guides/setup-hooks.md`, `docs/guides/contradiction-invalidation.md`, `docs/concepts/architecture.md`,
+  `docs/reference/cli.md`, `README.md`, `AGENTS.md`, `SKILL.md`.
+
+### Upgrading
+
+The first open adds one table; there is no step to run. Restart `clawmem watch`. If you set `CLAWMEM_JUDGE_MODEL=claude-haiku-4-5`, remove it. Checks dropped
+before the upgrade are not repeated. See [upgrading](docs/guides/upgrading.md).
+
+### Verification
+
+- Full suite on Bun 1.3.14 and on 1.4.2: 4,811 pass, 0 fail, 3 todo on each. No new type errors in `src/`.
+- A cross-model adversarial review of the code, tests and docs, six turns to zero remaining findings (20 → 15 → 5 → 4 → 4 → 0). It
+  turned the first design, which reused the per-pair queue, into one leased row per call.
+- 27 deliberate breakages of the new code: the tests catch 26. The other one changes only when a call is given up, not whether.
+- Judge models were compared through the `claude-cli` lane only. The `anthropic` lane's request was checked against the API
+  documentation and by its unit tests, not by live calls.
+
+### What didn't change
+
+What a verdict does to the older document's confidence, the prompt, the 20 s and 15 s limits, the merge-time
+gate's fallback to its heuristic, and invalidation, which stays off unless you arm it. Without a judge, nothing here runs.
+
+---
+
 ## v0.43.8 — documentation and source comments only
 
 No behaviour change. The release notes, the troubleshooting guide, the query-pipeline guide and some source

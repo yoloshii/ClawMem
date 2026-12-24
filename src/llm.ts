@@ -2225,7 +2225,7 @@ export class LlamaCpp implements LLM {
       return {
         ok: true,
         text: choice?.message?.content || "",
-        model: data.model || this.remoteLlmUrl,
+        model: data.model || this.remoteLlmModel || this.remoteLlmUrl,
         truncated: choice?.finish_reason === "length",
       };
     } catch (error) {

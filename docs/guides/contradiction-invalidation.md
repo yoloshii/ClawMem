@@ -151,7 +151,8 @@ different judges will not have the same false-positive rate.
 
 If you change the judge model, the calibration you did under the old one no longer holds —
 `judge_runs.model` and `prompt_version` are recorded on every run precisely so you can scope
-calibration queries to one judge.
+calibration queries to one judge. v0.43.9 changed the default model of the `anthropic` and `claude-cli`
+lanes, so a calibration made on the old default (`claude-haiku-4-5`) needs repeating.
 
 ### 4. What your corpus is made of
 
@@ -292,7 +293,10 @@ export CLAWMEM_CONTRADICTION_INVALIDATE=true
 Only the exact string `true` arms it; any other value leaves it shadowed. Set it wherever the hook
 actually runs — for Claude Code, the `env` block of your hook configuration. A shell `export`
 affects only processes started from that shell. (The OpenClaw plugin host is deliberately not
-listed: arming is unsupported there per the callout above.)
+listed: arming is unsupported there per the callout above.) `clawmem watch` applies verdicts too — for the
+transcript ranges it takes again and, since v0.43.9, for the judge calls it repeats — under its OWN
+environment. Set this variable and `CLAWMEM_JUDGE_*` for the watcher as you set them for the hooks: a
+watcher with another judge sends the waiting facts to that judge.
 
 ### Step 5 — monitor, and know how to undo it
 

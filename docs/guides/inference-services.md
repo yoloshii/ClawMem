@@ -165,7 +165,7 @@ back to the stock model for judging.
 |---|---|---|
 | `CLAWMEM_JUDGE_URL` | (none) | Endpoint base URL. Setting it activates the judge (`openai` lane unless `_PROVIDER` says otherwise). |
 | `CLAWMEM_JUDGE_PROVIDER` | `openai` when `_URL` set | `openai` \| `anthropic` \| `claude-cli`. |
-| `CLAWMEM_JUDGE_MODEL` | provider-specific | **Required** on `openai`; defaults to `claude-haiku-4-5` on `anthropic`/`claude-cli`. |
+| `CLAWMEM_JUDGE_MODEL` | provider-specific | **Required** on `openai`; defaults to `claude-sonnet-5-6` on `anthropic`/`claude-cli` (`claude-haiku-4-5` through v0.43.8). |
 | `CLAWMEM_JUDGE_API_KEY` | (none) | Bearer / `x-api-key`. On `anthropic`, falls back to `ANTHROPIC_API_KEY`. |
 | `CLAWMEM_JUDGE_NO_THINK` | `false` | Judge-lane `/no_think` — only useful for a local Qwen-family judge. |
 | `CLAWMEM_JUDGE_STRUCTURED` | `false` on `openai`, `true` otherwise | Schema-constrained output where the lane supports it. |
@@ -188,20 +188,30 @@ export CLAWMEM_JUDGE_API_KEY=YOUR_KEY_PLACEHOLDER   # or rely on ANTHROPIC_API_K
 export CLAWMEM_JUDGE_PROVIDER=claude-cli
 ```
 
-**Recommended judge: `claude-haiku-4-5`** (the `anthropic`/`claude-cli` default) — the task
-is a short pairwise classification (~1.5K tokens in, a few hundred out; roughly $0.003 per
-evaluation at API list pricing), and the recommendation is backed by the judge evaluation
-suite, not parameter count. If your `judge_runs`/`judge_events` audit rows show borderline
-verdicts, `claude-sonnet-5` is the natural one-variable upgrade candidate — **use the
-`anthropic` API lane for it**: the `claude-cli` lane's 20-second spawn budget (sized to fit
-the Stop-hook window) suits Haiku, while Sonnet-class models with adaptive thinking can
-exceed it on long candidate texts. Honest status: the preserved Sonnet artifact (CLI lane)
-shows zero fabricated verdicts; contradiction recall 3/4 (one 20-second spawn timeout on
-the numeric case); long-input 0/2 (one borderline `update` label, one timeout) — **no
-passing API-lane artifact exists yet**, so treat Sonnet as an unverified upgrade and validate it on your own key with
-the shipped harness (`eval-bundles/judge-override-2026-08-01/tooling/capability-eval.ts`).
+**Recommended judge: `claude-sonnet-5-6`** (the `anthropic`/`claude-cli` default since v0.43.9) — the task
+is a short pairwise classification (~2K tokens in, a few hundred out; roughly $0.01 per
+evaluation at API list pricing). Measured through the `claude-cli` lane: it passes every gate of
+the judge evaluation suite (`eval-bundles/judge-override-2026-08-01/`, artifact
+`sonnet56-claude-cli-run1.json`), and on 32 batches of recorded decisions it answered in 3.8 s at
+the median and 7.6 s at most, with 7 of its 8 `update`/`contradiction` verdicts repeated by a
+larger model. The `anthropic` lane sends the same prompt and schema to the same model; it was not
+measured separately.
+
+**Do not use `claude-haiku-4-5`**, the default through v0.43.8. On the `claude-cli` lane it thinks
+for thousands of tokens on this prompt and took 23 to 85 s on recorded decisions, so most calls ran
+into the lane's 20-second limit; with thinking off, which is how the `anthropic` lane calls it, it
+reports relations between unrelated decisions. If you set `CLAWMEM_JUDGE_MODEL` to it, remove the
+setting. `claude-haiku-5-5` is fast and cheap, but about half of its `update`/`contradiction`
+verdicts on the same 32 batches were not repeated by the larger model.
+
 Any sufficiently capable instruct model works through the `openai` lane — run
 `clawmem doctor` to smoke-test whatever you configure.
+
+**When a call brings no answer** (a timeout, an outage, a cut or unreadable reply), the check is not
+lost (v0.43.9): the new facts are stored, and `clawmem watch` repeats the call, with a growing pause.
+After six failed repeats, a little over a day, it gives the check up. Without the watcher, run
+`clawmem repair stop-queue --run`. `clawmem doctor` shows the calls that wait and the checks given up,
+and warns when a fifth or more of the last 7 days' checks of new decisions (at least 10) got no answer.
 
 **What configuring a judge activates:** confidence erosion on contradicted/superseded
 decisions (−0.25 / −0.15, floored, reversible) goes live. Removing documents from retrieval

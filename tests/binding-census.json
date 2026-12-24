@@ -620,6 +620,24 @@
   "judge_pair_verdicts.verdict": {
    "class": "constant/generated"
   },
+  "judge_retries.claim_token": {
+   "class": "constant/generated"
+  },
+  "judge_retries.lease_expires_at": {
+   "class": "constant/generated"
+  },
+  "judge_retries.next_retry_at": {
+   "class": "constant/generated"
+  },
+  "judge_retries.payload": {
+   "class": "json-list"
+  },
+  "judge_retries.queued_at": {
+   "class": "constant/generated"
+  },
+  "judge_retries.session_id": {
+   "class": "identifier"
+  },
   "judge_runs.consumer": {
    "class": "constant/generated"
   },

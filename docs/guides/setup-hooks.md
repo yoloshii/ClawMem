@@ -216,8 +216,9 @@ The Stop-event hooks do not deduplicate by content window (through v0.40.3 they 
 configured (`CLAWMEM_JUDGE_*`, v0.29.0 — disabled otherwise), it classifies each session's new
 facts against the memories they resemble, and a `contradiction` verdict lowers the older
 document's confidence by 0.25 (floored at 0.2). That is a ranking signal — the document stays
-retrievable. A pair it has decided is not judged again, and a verdict whose older document changed
-during the call is re-judged against the new content by the watcher.
+retrievable. A verdict on a pair takes effect once, and a verdict whose older document changed
+during the call is re-judged against the new content by the watcher. The watcher also repeats a judge
+call that brought no answer (v0.43.9); without it, `clawmem repair stop-queue --run` does.
 
 When erosion reaches the floor the hook can additionally set `invalidated_at`, which removes the
 document from FTS and vector retrieval outright. **That step is off by default** — it logs
