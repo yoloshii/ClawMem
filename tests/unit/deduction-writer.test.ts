@@ -388,6 +388,30 @@ describe("the claude -p route", () => {
   });
 });
 
+test("a claude that exits before it reads its input is a failed call, not a crash", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "writer-exit-"));
+  const path = process.env.PATH;
+  const uncaught: unknown[] = [];
+  const note = (e: unknown) => { uncaught.push(e); };
+  process.on("uncaughtException", note);
+  try {
+    writeFileSync(join(dir, "claude"), "#!/bin/sh\necho 'not logged in' >&2\nexit 1\n");
+    chmodSync(join(dir, "claude"), 0o755);
+    process.env.PATH = `${dir}:${path}`;
+    const { judge } = resolveJudge({ CLAWMEM_JUDGE_PROVIDER: "claude-cli" }) as { judge: Judge };
+    for (let i = 0; i < 10; i++) {
+      const r = await judge.judge({ system: "s", user: "x".repeat(300_000) });   // more than the pipe holds
+      expect(r).toMatchObject({ ok: false, detail: "claude -p exit 1: not logged in\n" });
+    }
+    await Bun.sleep(50);
+    expect(uncaught).toEqual([]);
+  } finally {
+    process.off("uncaughtException", note);
+    process.env.PATH = path;
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 20_000);
+
 test("the doctor warns from three failed calls on, for a week after the last", () => {
   const r = { model: "claude-cli/m", failures: 3, since: "2026-01-01T00:00:00.000Z", last: "2026-01-02T00:00:00.000Z", detail: "timeout" };
   const day = 24 * 3_600_000, last = Date.parse(r.last);

@@ -4,6 +4,18 @@ For upgrade instructions (migration steps, opt-in features, verification command
 
 ---
 
+## v0.44.1 — a `claude` that exits early no longer ends its host
+
+- **Fixed:** on the `claude-cli` route of the contradiction judge (v0.29.0 and later) and of the deduction writer (v0.44.0), a `claude` that exits before it reads its input, for example
+  because nobody is logged in, broke the pipe, and the uncaught error could end the process that called it: a hook, or `clawmem watch`. With an ordinary request it happened in 1 to 6 of 30 tries, with
+  one larger than the pipe holds in most. It is a failed call now, with the reason `claude` gave. Found while v0.44.0 was being rolled out.
+- **Tests:** `tests/unit/deduction-writer.test.ts`, with a real child process.
+
+### Verification
+
+- Every test file that reaches the judge, on Bun 1.3.14 and on 1.4.2: 72 files, 2,060 pass, 0 fail on each. The full suite ran on v0.44.0; this release adds one listener to it.
+- The new test fails without the fix. A cross-model review of the change found nothing further.
+
 ## v0.44.0 — deductions can come from a stronger model, and they fade
 
 The background workers draw deductions from recent notes. The stock 1.7B model cannot do that: since v0.43.10 its copies are refused, and little is left. In a test on

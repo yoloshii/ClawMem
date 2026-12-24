@@ -458,6 +458,9 @@ function makeClaudeCliLane(config: ResolvedConfig, deps: JudgeDeps): Judge {
             done({ ok: false, reason: "unavailable", detail: `claude -p exit ${code}: ${stderr.slice(0, 300)}` });
           }
         });
+        // A child that exits before it reads (not logged in, a bad option) breaks the pipe. Its `close` says why; without a
+        // listener the broken pipe is an uncaught error that ends the host process.
+        child.stdin?.on?.("error", () => {});
         child.stdin?.write(req.user);
         child.stdin?.end();
       });
