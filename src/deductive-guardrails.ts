@@ -37,6 +37,7 @@ import type { LLM } from "./llm.ts";
 import { extractJsonFromLLM } from "./amem.ts";
 import { extractSubjectAnchorsLexical } from "./text-similarity.ts";
 import { relWeightSql } from "./relation-weight.ts";
+import { repeatsPrompt, VALIDATOR_RESIDUE } from "./schema-placeholder.ts";
 
 // =============================================================================
 // Types
@@ -346,7 +347,8 @@ Rules:
 3. If the conclusion is supported but could be phrased more precisely, return a revised conclusion.
 
 Respond with ONLY a JSON object:
-{"accepted": true|false, "conclusion": "revised or original", "premises": ["revised or original"], "reason": "brief"}
+{"accepted": true|false, "conclusion": "{{conclusion}}", "premises": ["{{premise}}"], "reason": "{{reason}}"}
+(structure only: write the conclusion and the premises out, revised or unchanged; never emit a {{...}} token)
 
 Do not include any other text. /no_think`;
 
@@ -466,16 +468,19 @@ export async function validateDeductiveDraft(
     };
   }
 
-  // Accepted, possibly with LLM refinement
+  // Accepted, possibly with LLM refinement. A rewording stands only if it passes what the draft passed: it gives back
+  // no prompt text, says something, and names nothing outside the cited sources. Otherwise the draft's own text stays.
+  const echoes = (s: string) => repeatsPrompt(s, VALIDATION_PROMPT_TEMPLATE, VALIDATOR_RESIDUE);
+  const reworded = typeof parsed.conclusion === "string" ? parsed.conclusion.trim() : "";
+  const keepReworded = reworded.length >= 10 && !echoes(reworded) &&
+    scanConclusionContamination(store, reworded, uniqueSourceIds, candidatePool).hits.length === 0;
   return {
     accepted: true,
-    conclusion:
-      typeof parsed.conclusion === "string" && parsed.conclusion.trim()
-        ? parsed.conclusion
-        : draft.conclusion,
+    conclusion: keepReworded ? reworded : draft.conclusion,
+    // The premises go with the conclusion they were written for.
     premises:
-      Array.isArray(parsed.premises) &&
-      parsed.premises.every((p) => typeof p === "string")
+      keepReworded && Array.isArray(parsed.premises) &&
+      parsed.premises.every((p) => typeof p === "string" && !echoes(p))
         ? (parsed.premises as string[])
         : draft.premises,
   };

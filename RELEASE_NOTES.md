@@ -4,6 +4,55 @@ For upgrade instructions (migration steps, opt-in features, verification command
 
 ---
 
+## v0.43.10 — the consolidation worker stores no copies, and loses no second deduction
+
+Faults of the background consolidation worker (off by default). The first three were found on a long-running vault, the last one in review:
+
+- **The pattern pass stored its own prompt.** The prompt's example value, "Clear statement of the pattern", looks like an answer, and the
+  stock 1.7B model gave it back: 46 of 47 patterns over 48 groups of recorded observations. The echo became a stored pattern; every later echo was
+  sent to the contradiction judge, compared with itself, and merged into it. That one row had collected 17,500 observations, and an observation credited to an active pattern is
+  never offered to the pass again.
+- **A second deduction from the same sources on one day was lost.** A deduction's path was the date and the source ids, so the
+  second insert failed on the unique path (153 times in four weeks) after its model calls were spent.
+- **Copies were stored as deductions.** Of the last 1,500 stored deductions, 53% repeat a title, a fact or a sentence of one cited source almost
+  word for word, and another 12% one of a note they do not cite. The prompt forbids that; nothing checked it. A few dozen more held an example value of the validator's
+  prompt, "revised or original".
+- **The heavy lane ran without a pause.** With `CLAWMEM_HEAVY_LANE=true` and no interval set, the unset variable replaced the default, and the
+  timer fell to 1 ms: a new tick started as soon as the last one ended. The query-rate gate and the batch sizes lost their defaults the same way.
+
+### What changed
+
+- **Pattern pass** (`src/consolidation.ts`, `src/schema-placeholder.ts`, `src/text-similarity.ts`): the example is a `{{pattern}}` skeleton and the rules quote no sample
+  pattern. A reply that gives back the prompt, or what one observation says, is refused. A pattern equal to a stored one but for whitespace merges without a judge call,
+  in every script and at every length. Stored copies of the old example are set to `status = 'inactive'` at the start of the pass, which gives their observations back.
+  An invalidated observation is no longer offered. A merge writes nothing if another worker retired, reworded or merged into the stored pattern
+  while the judge answered.
+- **Deductions**: the path ends in a hash of the conclusion, and the document is written with its provenance in one transaction. A conclusion already drawn that
+  day from the same sources is a duplicate, also when it was forgotten since; so is a word-for-word repeat of one of the last 20. A conclusion that copies one of the observations shown
+  is refused before the validator is called, and again if the validator rewords it into a copy (`restatementRejects` in the heavy lane's metrics).
+- **Validator** (`src/deductive-guardrails.ts`): its rewording replaces the draft only if it gives back no prompt text and passes the same scan for foreign entities as
+  the draft; its premises go with it.
+- **Both passes**: malformed entries of a reply no longer discard the good ones.
+- **Heavy lane** (`src/maintenance.ts`): a variable that is unset, no whole number (`30m`) or too large for a timer takes the documented default.
+- **With the stock 1.7B model the passes now store hardly any pattern and far fewer deductions.** For patterns it copies one title instead of the example; of 36 deductions it drafted from recorded
+  notes, 22 were copies and 8 were stored. The passes need a stronger model behind `CLAWMEM_LLM_URL` ([measurements](docs/guides/inference-services.md#llm-server)).
+- **Tests:** `tests/unit/consolidation-echo.test.ts`.
+- **Docs:** `docs/guides/upgrading.md`, `docs/guides/inference-services.md`, `docs/guides/systemd-services.md`, `docs/concepts/architecture.md`,
+  `docs/concepts/composite-scoring.md`.
+
+### Upgrading
+
+Restart every process that hosts the worker: `clawmem watch`, and `clawmem mcp` where the variable is set. No schema change. See [upgrading](docs/guides/upgrading.md).
+
+### Verification
+
+- Full suite on Bun 1.3.14 and on 1.4.2: 4,924 pass, 0 fail, 3 todo on each (each file in its own process, 30 s per test); one more test was added afterwards and
+  passes on both. No new type errors in `src/`.
+- A cross-model adversarial review of the code, tests and docs, nine turns to zero remaining findings (20 → 20 → 9 → 5 → 4 → 3 → 1 → 1 → 0). After the second turn two
+  additions were taken out again: a rotation of batches without a result, and a fuzzy match for repeated conclusions.
+- 66 deliberate breakages of the new code: the tests catch 65. The other one changes nothing (a value with a unit is refused by a second check).
+- Old and new code were run on the same recorded notes with the stock model: the old one stored the placeholder and lost second deductions, the new one did neither.
+
 ## v0.43.9 — the contradiction judge answers in time, and a call without an answer is repeated
 
 With a judge on the `claude-cli` lane, most checks of a new decision against older ones never finished. The lane's default

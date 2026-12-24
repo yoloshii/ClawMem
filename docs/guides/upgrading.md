@@ -1,6 +1,6 @@
 # Upgrading ClawMem
 
-Guide for upgrading between released versions. Current: **v0.43.9**.
+Guide for upgrading between released versions. Current: **v0.43.10**.
 
 ClawMem upgrades are designed to be drop-in: pull the new version, restart any long-lived processes, and the SQLite schema auto-migrates on first open. This guide documents per-version specifics for upgrades that have additional considerations beyond the quick path below.
 
@@ -59,6 +59,30 @@ docker compose up -d reranker                      # /v1/rerank on :8090
 **Already on the sidecar?** It stays correct, and nothing requires a change. The Q8_0 GGUF frees about 3 GB of VRAM, is somewhat slower per document, and ranked like the sidecar in a side-by-side comparison ([measurements](inference-services.md#zerank-2-reranker-the-q8_0-gguf-or-the-bf16-sidecar)). To switch, stop the sidecar (`docker compose stop reranker`; its `unless-stopped` policy keeps it down across reboots), start the GGUF on `:8090`, and run `clawmem rerank-health`.
 
 `CLAWMEM_RERANK_URL` already points at `:8090`, so nothing else changes. **zembed-1** (embedding) and **qwen3-reranker-0.6B** (default reranker) are unaffected. See [`extras/rerankers/zerank-2-seq/`](../../extras/rerankers/zerank-2-seq/) for details. zerank-2 has been Apache-2.0 since 2026-07-24, so commercial use is allowed.
+
+---
+
+## v0.43.10: the consolidation worker stores no copies, and loses no second deduction
+
+Only for vaults that run a background worker (`CLAWMEM_ENABLE_CONSOLIDATION` or `CLAWMEM_HEAVY_LANE`). Restart every process
+that hosts one: `clawmem watch`, and each `clawmem mcp` that has the variable set (reconnect the session). No schema change, no other step.
+
+- **Placeholder patterns are retired on the worker's next pattern pass.** Rows of `consolidated_observations` that hold the old prompt's example, "Clear statement of
+  the pattern" (alone or with one of a few tails such as "in code"), "User works on code" or "User frequently modifies X", get `status = 'inactive'`; no row is deleted. The
+  observations credited to them can be consolidated again. The worker logs each row it retires. To see the candidates first:
+
+  ```bash
+  sqlite3 -readonly ~/.cache/clawmem/index.sqlite "SELECT id, proof_count, observation FROM consolidated_observations
+    WHERE status = 'active' AND (observation LIKE '%clear statement of the pattern%'
+      OR observation LIKE 'user works on code%' OR observation LIKE 'user frequently modifies x%')"
+  ```
+
+  This is an approximation. The worker keeps a row that goes on to say something, and it also finds copies with other spacing or emphasis.
+- **With the stock 1.7B LLM, expect hardly any new pattern and far fewer deductions.** One that only copies an observation is now refused, and most of what that model
+  writes is a copy: 37 of 37 patterns and 22 of 36 deductions in a test on recorded notes. For results, point `CLAWMEM_LLM_URL` at a stronger model. It then also serves query expansion, intent and enrichment, so weigh its speed and cost: see [LLM server](inference-services.md#llm-server).
+- **`CLAWMEM_HEAVY_LANE=true` without `CLAWMEM_HEAVY_LANE_INTERVAL`** ran the heavy lane again as soon as it had finished, and without `CLAWMEM_HEAVY_LANE_MAX_USAGES`
+  its query-rate gate never held it back. Variables that are unset or no whole number now take their documented defaults: every 30 minutes, 30 uses per 10 minutes.
+- Deductions stored earlier stay as they are, copies included. New ones have a longer file name.
 
 ---
 

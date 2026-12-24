@@ -18,6 +18,8 @@
  * real-looking examples, so this blocklist stays narrow.
  */
 
+import { bareStatement, isNearCopy } from "./text-similarity.ts";
+
 // Exact placeholder strings that must never be persisted as facts, titles, or triple components.
 // Defense-in-depth: even though prompts now use structure-only skeletons (no copyable example
 // content), a weak model could still echo these phrases from the schema description itself.
@@ -44,6 +46,52 @@ export const SCHEMA_PLACEHOLDER_STRINGS = new Set([
 export const CAUSAL_RESIDUE = new Set([
   "brief explanation of causal relationship",
 ]);
+
+/**
+ * What the pattern prompt of the consolidation worker held through v0.43.9: a real-looking example value and two sample
+ * patterns. The stock 1.7B model answered with them, the example also with one of these tails. Stored rows are retired on
+ * this list, so it holds only what was seen: any other continuation may say something.
+ */
+const OLD_PATTERN_ECHOES = new Set([
+  ...["", "code", "action", "code examples", "different contexts", "tests", "documentation", "examples", "practice", "use"]
+    .map(tail => `clear statement of the pattern${tail && ` in ${tail}`}`),
+  "user works on code",
+  "user frequently modifies x",
+]);
+
+/** True when a stored or proposed pattern is the example of the old prompt, whatever its case, spacing, emphasis or final stop. */
+export function isOldPatternEcho(text: string): boolean {
+  const plain = text.toLowerCase().replace(/(\*\*|__|[*_`"])(.+?)\1/g, "$2").replace(/\s+/g, " ").trim();
+  return OLD_PATTERN_ECHOES.has(plain.replace(/^(clear statement of the pattern):/, "$1").replace(/\.$/, ""));
+}
+
+/** True for what the prompts write for an observation without facts or context: labels and empty values, nothing else. */
+function isEmptyEvidence(text: string): boolean {
+  return /^(?:(?:facts|context|narrative):|none|\[\]|[\s,.])+$/iu.test(bareStatement(text));
+}
+
+/** The deduction validator's skeleton through v0.43.9, and what its rules ask for. */
+export const VALIDATOR_RESIDUE = new Set(["revised or original", "revised conclusion"]);
+
+/**
+ * True when `text` gives back the prompt it answers: one of its {{tokens}} with no statement around it, a token without its
+ * braces, a line or heading, or any stretch of three words and more. `fixedPrompt` is the prompt without the observations, so
+ * the check follows the prompt when that changes. A statement that mentions a {{token}} is content.
+ */
+export function repeatsPrompt(text: string, fixedPrompt: string, residue?: ReadonlySet<string>): boolean {
+  if (isEmptyEvidence(text)) return true;
+  const plain = bareStatement(text);
+  if ([text, plain, plain.replace(/^\p{L}+:\s*/u, "")].some(t => isSchemaPlaceholder(t, residue))) return true;
+  const words = (s: string) => s.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  const count = (s: string) => (s === "" ? 0 : s.split(" ").length);
+  const tokens = fixedPrompt.toLowerCase().match(/\{\{[^{}]+\}\}/g) ?? [];
+  const bare = plain.toLowerCase().replace(/\{\{\s*([^{}]*?)\s*\}\}/g, "{{$1}}");
+  if (tokens.some(t => bare.includes(t) && count(words(bare.replaceAll(t, " "))) < 4)) return true;
+  const own = words(text);
+  if (count(own) >= 3 && ` ${words(fixedPrompt)} `.includes(` ${own} `)) return true;
+  const lines = fixedPrompt.split(/\n+/).flatMap(l => [l, l.split(/[(:]/)[0]!]);   // each line, and the label it starts with
+  return [...tokens.map(t => t.slice(2, -2)), ...lines].some(p => words(p).length > 0 && (words(p) === own || isNearCopy(text, p)));
+}
 
 /**
  * Contradiction residue, scoped to the REASONING field.

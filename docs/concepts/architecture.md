@@ -130,13 +130,24 @@ See [graph traversal](../internals/graph-traversal.md) for edge types, traversal
 
 The background consolidation worker has three independent safety gates that prevent observation contamination, accidental cross-entity merges, and unchecked contradictions from landing in the vault.
 
+### Phase 2 — no echo, no copy
+
+A pattern is stored only if it says something the prompt and the single observations do not (v0.43.10):
+
+- **An echo of the prompt is refused.** Through v0.43.9 the prompt's example held a real-looking value ("Clear statement of the pattern"), and the stock 1.7B model answered with it. The example is now a `{{pattern}}` skeleton, and a reply that gives back a line or phrase of the prompt is refused. Stored copies of the old example (alone, or with one of the tails that were seen, such as "in code") are set to `status='inactive'` at the start of the pass, which gives back the observations credited to them: an observation credited to an active pattern is not offered again.
+- **A copy of one observation is refused**: of its title, a fact, its context, or a sentence of those (3-gram cosine ≥ 0.9 over the letters and digits of any script, with the same numbers, comparisons and English negations in the same order), unless two of the cited observations say it in the same words.
+- **The same statement again** (equal but for whitespace) merges without the contradiction check below: no judge call, no audit run. (With `CLAWMEM_MERGE_GUARD_DRY_RUN=true` the first similar row is taken, as before, also if a later one is equal.)
+- **A merge is written only if the stored pattern still is the one it was decided on.** One that another worker retired, reworded or merged into during the judge's call is left alone.
+
+Observations whose patterns were all refused stay unconsolidated, and the next pass is shown them again, as after a reply without patterns.
+
 ### Phase 2 — name-aware merge safety
 
 When the worker finds a candidate existing observation to merge a new pattern into, it runs a deterministic name-aware gate before updating. The gate extracts entity anchors from both the new and existing texts — first via `entity_mentions` (if the source docs are enriched), falling back to lexical proper-noun extraction — and compares them with normalized character 3-gram cosine similarity. When anchor sets differ materially (Jaccard ≤ 0.5), the merge is hard-rejected regardless of text similarity. Otherwise, a dual-threshold score applies: `CLAWMEM_MERGE_SCORE_NORMAL` (default `0.93`) for aligned anchors, `CLAWMEM_MERGE_SCORE_STRICT` (default `0.98`) as the strictest fallback. This prevents "Alice decided X" from merging into "Bob decided X" just because the predicate is identical. Set `CLAWMEM_MERGE_GUARD_DRY_RUN=true` to log rejections without enforcing them.
 
 ### Phase 2 — contradiction-aware merge gate
 
-After the name-aware gate passes, the worker checks whether the new observation contradicts the existing one. Since v0.29.0 the check runs through the configured **contradiction judge** (`CLAWMEM_JUDGE_*`, the same strict relation-array contract as the decision-extractor hook); with no judge configured, only the deterministic heuristic runs (negation asymmetry, number/date mismatch) and outcomes are constrained to the non-deactivating `link` policy. Mutation-authorizing evaluations commit durable `judge_runs`/`judge_events` audit rows in the same transaction as the resulting mutation; non-mutating outcomes write standalone rows. If the final confidence meets `CLAWMEM_CONTRADICTION_MIN_CONFIDENCE` (default `0.5`), the merge is blocked and one of two policies applies (configured via `CLAWMEM_CONTRADICTION_POLICY`):
+After the name-aware gate passes, and unless the two statements are equal, the worker checks whether the new observation contradicts the existing one. Since v0.29.0 the check runs through the configured **contradiction judge** (`CLAWMEM_JUDGE_*`, the same strict relation-array contract as the decision-extractor hook); with no judge configured, only the deterministic heuristic runs (negation asymmetry, number/date mismatch) and outcomes are constrained to the non-deactivating `link` policy. Mutation-authorizing evaluations commit durable `judge_runs`/`judge_events` audit rows in the same transaction as the resulting mutation; non-mutating outcomes write standalone rows. If the final confidence meets `CLAWMEM_CONTRADICTION_MIN_CONFIDENCE` (default `0.5`), the merge is blocked and one of two policies applies (configured via `CLAWMEM_CONTRADICTION_POLICY`):
 
 - `link` (default) — insert a new `consolidated_observations` row and set the old row's `invalidated_by` column as a **backlink** to the new row. Both remain active and queryable. *(Phase 2 does not insert `memory_relations` edges — `contradicts` edges come from Phase 3 deductive synthesis.)*
 - `supersede` — insert the new row and mark the old row `status='inactive'` with `invalidated_at`/`superseded_by` set. The old row is filtered from retrieval but preserved for audit. **Requires a configured judge**: without one, a configured `supersede` is loudly constrained to `link` (`clawmem doctor` reports the policy as inactive).
@@ -147,11 +158,13 @@ Phase 3 deductive synthesis applies the same `contradicts` link for any draft th
 
 Phase 3 synthesizes cross-session insights from recent observations into `content_type='deductive'` documents. The draft-generation LLM can produce drafts whose conclusion references entities that only appear in the candidate pool but not in the cited sources — a form of context bleed. Each draft runs through a three-layer validator:
 
-1. **Deterministic pre-checks** — reject empty conclusions; reject drafts whose `source_indices` don't resolve to at least two unique source docs; reject drafts whose conclusion names an entity (entity-aware via `entity_mentions`, lexical fallback via proper-noun extraction) that exists in the candidate pool but not in any cited source.
+1. **Deterministic pre-checks** — reject empty conclusions; reject a conclusion that copies a title, a fact or a sentence of one of the observations shown, cited or not (v0.43.10; checked again on the validator's rewording); reject drafts whose `source_indices` don't resolve to at least two unique source docs; reject drafts whose conclusion names an entity (entity-aware via `entity_mentions`, lexical fallback via proper-noun extraction) that exists in the candidate pool but not in any cited source.
 2. **LLM validator** — a separate LLM call checks that the conclusion is genuinely supported by the cited source snippets. Fail-open: if the validator times out or returns malformed JSON, the draft is accepted and flagged via the `validatorFallbackAccepts` stat so operators can detect when the LLM path is effectively offline.
-3. **Dedupe** — accepted drafts are compared against recent deductive observations to prevent duplicates.
+3. **Dedupe** — accepted drafts are compared against the 20 most recent deductive observations to prevent duplicates. The same conclusion again, or one already drawn from the same sources that day (also if it was forgotten since), is skipped without a judge call (v0.43.10); one that shares most words with a stored title goes through the contradiction check.
 
-Rejection reasons are tracked individually in `DeductiveSynthesisStats` (`contaminationRejects`, `invalidIndexRejects`, `unsupportedRejects`, `emptyRejects`, `dedupSkipped`, `validatorFallbackAccepts`) so Phase 3 yield can be diagnosed without enabling extra logging.
+The document's path holds the date, the source ids and a hash of the conclusion, so two conclusions drawn from the same sources on one day are two documents. Through v0.43.9 the hash was missing and the second insert failed. The document and its provenance are written in one transaction.
+
+Rejection reasons are tracked individually in `DeductiveSynthesisStats` (`contaminationRejects`, `invalidIndexRejects`, `unsupportedRejects`, `emptyRejects`, `placeholderRejects`, `restatementRejects`, `dedupSkipped`, `validatorFallbackAccepts`) so Phase 3 yield can be diagnosed without enabling extra logging.
 
 Since v0.41.4 both passes fit their prompt to the LLM's context (read fresh, counted as the chat endpoint will see it, with a 500-token reply): the Phase 2 cluster prompt and the Phase 3 draft prompt hold the leading sources that fit, in their selection order, and the numbering, the source-index bounds, the document mapping, the validator's context and `DeductiveSynthesisStats.considered` all use exactly those: `considered` is the number of sources the model was shown, 0 when fewer than two fit or the fitting used up the call's deadline (no call is made then). With fewer than two observations selected nothing is fitted or sent, and `considered` stays the selection count (0 or 1), as before v0.41.4. Fewer than two sources fit → no synthesis that tick. A reply the server cut is neither a synthesis nor a deduction (counted as a null call in Phase 3).
 
@@ -299,7 +312,7 @@ Every scheduled heavy-lane attempt writes rows to `maintenance_runs` via `insert
 | `created_count` | Phase 3 only: `DeductiveSynthesisStats.created`. |
 | `rejected_count` | Phase 3 only: `DeductiveSynthesisStats.rejected` (the sum of all reject reasons). |
 | `null_call_count` | Phase 3 only: `DeductiveSynthesisStats.nullCalls`. |
-| `metrics_json` | Phase 2: `{ selector, candidateCount? }`. Phase 3: the full `DeductiveSynthesisStats` breakdown (contamination rejects, invalid index rejects, unsupported rejects, empty rejects, dedupe skipped, validator fallback accepts). |
+| `metrics_json` | Phase 2: `{ selector, candidateCount? }`. Phase 3: the full `DeductiveSynthesisStats` breakdown (contamination rejects, invalid index rejects, unsupported rejects, empty rejects, placeholder rejects, restatement rejects, dedupe skipped, validator fallback accepts). |
 | `started_at` / `finished_at` | Both ISO 8601 UTC. `finished_at` is null for rows that were never finalized because the process crashed between `insertMaintenanceRun` and `finalizeMaintenanceRun`. |
 
 Operators can use these rows to reconstruct any lane decision without reading worker logs:

@@ -17,9 +17,10 @@ import { monoNow, deadlineAfter, duration, isExpired, isoNow, epochNow, epochMs,
 import { budgetLayerOf, type LlamaCpp, type BudgetLlm, type LlmBackendId, type LlmCapacity, type ChatTokenCount } from "./llm.ts";
 import { MAX_LLM_GENERATE_TIMEOUT_MS } from "./limits.ts";
 import { extractJsonFromLLM } from "./amem.ts";
-import { isSchemaPlaceholder } from "./schema-placeholder.ts";
+import { isOldPatternEcho, repeatsPrompt } from "./schema-placeholder.ts";
 import { normalizedContent, stripLeadingMarks } from "./text-policy.ts";
-import { passesMergeSafety } from "./text-similarity.ts";
+import { flatStatement, isNearCopy, isSameWording, passesMergeSafety, sameStatement } from "./text-similarity.ts";
+import { hashContent } from "./indexer.ts";
 import { withWorkerLease } from "./worker-lease.ts";
 import { notLegacyArtifactSql, notLegacyTaintedNoteSql, resetLegacyDerivedNotes } from "./compaction-state.ts";
 import {
@@ -82,6 +83,8 @@ export interface DeductiveSynthesisStats {
   emptyRejects: number;
   /** Drafts rejected because the conclusion echoed the schema skeleton residue (anti-parrot) */
   placeholderRejects: number;
+  /** Drafts rejected because the conclusion copies a title, a fact or a sentence of one observation */
+  restatementRejects: number;
   /** Accepted drafts that were then skipped as deductive dedupe duplicates */
   dedupSkipped: number;
   /**
@@ -108,6 +111,7 @@ function emptyDeductiveStats(considered: number = 0): DeductiveSynthesisStats {
     unsupportedRejects: 0,
     emptyRejects: 0,
     placeholderRejects: 0,
+    restatementRejects: 0,
     dedupSkipped: 0,
     validatorFallbackAccepts: 0,
   };
@@ -479,6 +483,8 @@ export async function consolidateObservations(
       `candidateIds=${candidateIds ? candidateIds.length : "null"})`,
   );
 
+  retireEchoedPatterns(store);
+
   // Base SELECT — observation-type docs not yet consolidated.
   // Stale-first ordering joins recall_stats.last_recalled_at ASC with a
   // documents.last_accessed_at fallback so long-unseen docs bubble up first.
@@ -511,6 +517,7 @@ export async function consolidateObservations(
     FROM documents d
     ${joinClause}
     WHERE d.active = 1
+      AND d.invalidated_at IS NULL
       AND d.content_type = 'observation'
       AND d.facts IS NOT NULL
       AND ${notLegacyArtifactSql("d")}
@@ -555,6 +562,97 @@ export async function consolidateObservations(
   updateTrends(store);
 
   console.log("[consolidation] Observation consolidation complete");
+}
+
+/**
+ * Retires the stored patterns that repeat the old prompt's example. Each held every observation the model had credited to
+ * it, and an observation credited to an active pattern is never offered to this pass again. The row stays, as a
+ * superseded one does: only its status changes.
+ */
+function retireEchoedPatterns(store: Store): void {
+  const retire = store.db.prepare(
+    `UPDATE consolidated_observations SET status = 'inactive', updated_at = datetime('now') WHERE id = ? AND status = 'active' AND observation = ?`,
+  );
+  for (const row of echoedPatterns(store)) {
+    if (retire.run(row.id, row.observation).changes === 0) continue;
+    console.log(
+      `[consolidation] Retired pattern #${row.id} "${row.observation.slice(0, 60)}": it repeats the old prompt's example ` +
+        `(${safeParseDocIds(row.source_doc_ids).length} observations can be consolidated again)`,
+    );
+  }
+}
+
+function echoedPatterns(store: Store): { id: number; observation: string; source_doc_ids: string }[] {
+  return (store.db.prepare(
+    `SELECT id, observation, source_doc_ids FROM consolidated_observations WHERE status = 'active'`,
+  ).all() as { id: number; observation: string; source_doc_ids: string }[]).filter(r => isOldPatternEcho(r.observation));
+}
+
+/**
+ * True while a stored pattern still is what the merge was decided on: its text for the judge, its sources for the merge
+ * guard. Another worker, or an older ClawMem, may have retired or changed it during the judge's call; then nothing is
+ * written, and a later pass decides again. Call it inside the transaction that writes.
+ */
+function isStillAsRead(store: Store, existing: { id: number; observation: string; source_doc_ids: string }): boolean {
+  const row = store.db.prepare(`SELECT observation, source_doc_ids, status FROM consolidated_observations WHERE id = ?`)
+    .get(existing.id) as { observation: string; source_doc_ids: string; status: string } | null;
+  if (row?.status === "active" && row.observation === existing.observation && row.source_doc_ids === existing.source_doc_ids) return true;
+  console.log(`[consolidation] Pattern #${existing.id} changed while its merge was decided — nothing written`);
+  return false;
+}
+
+/**
+ * The characters of the facts (the two passes, the validator) and of a narrative or context that the prompts show; a copy
+ * can end where the excerpt does.
+ */
+const SHOWN_FACTS_CHARS = [300, 200];
+const SHOWN_TEXT_CHARS = 200;
+const SENTENCE_END = /(?<=[.!?])\s+|(?<=[。！？])|\n+/u;
+
+type Observation = { title?: string | null; facts?: string | null; text?: string | null };
+const withSentences = (texts: string[]) => texts.flatMap(t => [t, ...t.split(SENTENCE_END)]);
+
+/** Everything one observation states: its title, each fact, its text, and every sentence of those. */
+function statementsOf(o: Observation): string[] {
+  return withSentences([o.title ?? "", ...parseFacts(o.facts), o.text ?? ""]);
+}
+
+/**
+ * Its beginnings as the prompts show them, which a copy can repeat. No statements: the cut can take the condition off one. The
+ * facts are shown as the stored JSON, so their last element can be the beginning of a fact.
+ */
+function excerptsOf(o: Observation): string[] {
+  return withSentences([
+    ...SHOWN_FACTS_CHARS.flatMap(n => (o.facts ?? "").slice(0, n).split(/"\s*,\s*"/)), (o.text ?? "").slice(0, SHOWN_TEXT_CHARS),
+  ]);
+}
+
+/** True when `statement` copies the observation, or a part of it that the prompts show. */
+function copies(statement: string, o: Observation): boolean {
+  return [...statementsOf(o), ...excerptsOf(o)].some(t => isNearCopy(statement, t));
+}
+
+/** An observation's facts: a JSON array of strings, or plain text in older rows. */
+function parseFacts(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((f): f is string => typeof f === "string") : [raw];
+  } catch {
+    return [raw];
+  }
+}
+
+/** True when one observation already says `conclusion`. */
+function restatesOneObservation(conclusion: string, observations: readonly DocLike[]): boolean {
+  return observations.some(o => copies(conclusion, { title: o.title, facts: o.facts, text: o.narrative }));
+}
+
+/** The 1-based source numbers of a reply, as distinct ids of the observations it was shown. */
+function citedIds(indices: readonly unknown[], shown: readonly { id: number }[]): number[] {
+  return [...new Set(indices
+    .filter((i): i is number => Number.isInteger(i) && (i as number) >= 1 && (i as number) <= shown.length)
+    .map(i => shown[i - 1]!.id))];
 }
 
 /** v0.41.4 (BACKLOG 68.6): the reply room consolidation's two prompts reserve — what their `generate()` calls asked. */
@@ -624,8 +722,8 @@ async function synthesizeCluster(
   opts: { guarded?: boolean } = {},
 ): Promise<void> {
   // v0.41.4 (68.6): the prompt holds the sources that fit the context; numbering and index mapping use exactly those.
-  const clusterPrompt = (docs: readonly ObservationCluster["docs"][number][]) => {
-    const docsText = docs.map((d, i) =>
+  const clusterPrompt = (docs: readonly ObservationCluster["docs"][number][], shown?: string) => {
+    const docsText = shown ?? docs.map((d, i) =>
       `${i + 1}. [${d.modified_at}] "${d.title}"\n   Facts: ${d.facts?.slice(0, 300) || 'none'}\n   Context: ${d.context?.slice(0, 200) || 'none'}`
     ).join('\n\n');
 
@@ -639,19 +737,16 @@ For each pattern you identify:
 2. Count how many source observations support it (proof_count)
 3. List which source numbers (1-indexed) contribute
 
-Return ONLY valid JSON array:
+Return ONLY a JSON array in this shape (structure only: replace {{pattern}} with a real pattern, never emit it literally):
 [
-  {
-    "observation": "Clear statement of the pattern",
-    "proof_count": 3,
-    "source_indices": [1, 3, 5]
-  }
+  {"observation": "{{pattern}}", "proof_count": 2, "source_indices": [1, 2]}
 ]
 
 Rules:
-- Only include patterns supported by 2+ observations
-- Be specific — "user frequently modifies X" > "user works on code"
+- Only include patterns that two or more of the observations share; never restate a single observation
+- Be specific: name the file, tool, component or behavior that recurs
 - 1-5 patterns maximum
+- If nothing recurs, return []
 Return ONLY the JSON array. /no_think`;
   };
 
@@ -669,18 +764,24 @@ Return ONLY the JSON array. /no_think`;
 
   if (!Array.isArray(parsed)) return;
 
+  const fixedPrompt = clusterPrompt(docs, "");
+  let echoes = 0;
+  let restatements = 0;
   for (const pattern of parsed) {
+    if (typeof pattern?.observation !== "string" || !Array.isArray(pattern.source_indices)) continue;
     // 82.3 D7: the observation is a normalised field — a leading byte-order mark is removed HERE, before the
     // similarity search builds its deduplication key from the text and before any writer stores it.
-    if (typeof pattern.observation === "string") pattern.observation = stripLeadingMarks(pattern.observation);
-    if (!pattern.observation || !Array.isArray(pattern.source_indices) || pattern.source_indices.length < 2) continue;
+    pattern.observation = stripLeadingMarks(pattern.observation);
+    if (isOldPatternEcho(pattern.observation) || repeatsPrompt(pattern.observation, fixedPrompt)) { echoes++; continue; }
 
     // Map source indices to doc IDs — over the sources the prompt showed (v0.41.4: an index past them is refused)
-    const sourceDocIds = pattern.source_indices
-      .filter(i => i >= 1 && i <= docs.length)
-      .map(i => docs[i - 1]!.id);
-
+    const sourceDocIds = citedIds(pattern.source_indices, docs);
     if (sourceDocIds.length < 2) continue;
+
+    // What one observation says is no pattern, whatever sources the reply cites — unless two of the cited ones say it.
+    const shown = docs.map(d => ({ id: d.id, title: d.title, facts: d.facts, text: d.context }));
+    const saidBy = shown.filter(o => sourceDocIds.includes(o.id) && statementsOf(o).some(t => isSameWording(pattern.observation, t)));
+    if (saidBy.length < 2 && shown.some(o => copies(pattern.observation, o))) { restatements++; continue; }
 
     // Check for existing similar consolidated observation (avoid duplicates).
     // Two-stage gate: Jaccard shortlist + name-aware merge safety (Ext 3).
@@ -692,7 +793,14 @@ Return ONLY the JSON array. /no_think`;
       sourceDocIds,
       opts.guarded === true,
     );
-    if (existing) {
+    if (existing && sameStatement(existing.observation, pattern.observation)) {
+      // A statement cannot contradict itself: the merge needs no verdict, so no judge call and no audit run.
+      store.db.transaction(() => {
+        if (!isStillAsRead(store, existing)) return;
+        const { mergedIds } = mergeIntoExistingConsolidation(store, existing, sourceDocIds, pattern.observation);
+        console.log(`[consolidation] Updated observation #${existing.id}: proof_count=${mergedIds.length}`);
+      }).immediate();
+    } else if (existing) {
       // Ext 2 (judge-gated, v0.29.0): before merging into an existing consolidation,
       // check whether the new observation contradicts the existing one — through the
       // configured judge per the §J7 failure matrix (judge failure falls back to an
@@ -725,6 +833,7 @@ Return ONLY the JSON array. /no_think`;
         let appliedNewId = 0;
         store.db.transaction(() => {
           const runId = persistMergeEvaluation(store.db, "merge-phase2", null, evaluation);
+          if (!isStillAsRead(store, existing)) return;
           const { newId } = applyContradictoryConsolidationCore(
             store,
             existing,
@@ -753,6 +862,7 @@ Return ONLY the JSON array. /no_think`;
             });
           }
         })();
+        if (appliedNewId === 0) continue;
         console.log(
           `[consolidation] contradiction detected (policy=${effective.policy} ` +
             `source=${evaluation.result.source} confidence=${evaluation.result.confidence.toFixed(2)}): ` +
@@ -763,6 +873,7 @@ Return ONLY the JSON array. /no_think`;
         // UPDATE gains a transaction wrapping run + events + UPDATE).
         store.db.transaction(() => {
           const runId = persistMergeEvaluation(store.db, "merge-phase2", null, evaluation);
+          if (!isStillAsRead(store, existing)) return;
           const { mergedIds } = mergeIntoExistingConsolidation(
             store,
             existing,
@@ -787,6 +898,12 @@ Return ONLY the JSON array. /no_think`;
 
       console.log(`[consolidation] Created new observation: "${pattern.observation.slice(0, 60)}..." (proof=${sourceDocIds.length})`);
     }
+  }
+  if (echoes + restatements > 0) {
+    console.log(
+      `[consolidation] Refused ${echoes + restatements} of ${parsed.length} patterns for ${cluster.collection}: ` +
+        `${echoes} repeat the prompt, ${restatements} copy one observation`,
+    );
   }
 }
 
@@ -939,6 +1056,13 @@ export function findSimilarConsolidation(
 
   const queryWords = new Set(observation.toLowerCase().split(/\s+/).filter(w => w.length > 3));
 
+  // `forceEnforce` (v0.8.0 Ext 5) lets the heavy lane override the env
+  // `CLAWMEM_MERGE_GUARD_DRY_RUN` so operators can experiment with dry-run
+  // in the light lane without weakening heavy-lane guarantees.
+  const dryRun = forceEnforce
+    ? false
+    : process.env.CLAWMEM_MERGE_GUARD_DRY_RUN === "true";
+
   // Stage 1: Jaccard shortlist (broad candidate generation)
   const shortlist: Array<{ row: typeof existing[number]; jaccard: number }> = [];
   for (const obs of existing) {
@@ -947,19 +1071,14 @@ export function findSimilarConsolidation(
     const union = new Set([...queryWords, ...obsWords]).size;
     const jaccard = union > 0 ? intersection / union : 0;
 
-    if (jaccard > 0.5) {
+    // An equal statement is a candidate whatever its words: a short one has no word that counts here. Not in dry run, which
+    // keeps the choice made before the merge guard.
+    if (jaccard > 0.5 || (!dryRun && sameStatement(observation, obs.observation))) {
       shortlist.push({ row: obs, jaccard });
     }
   }
 
   if (shortlist.length === 0) return null;
-
-  // `forceEnforce` (v0.8.0 Ext 5) lets the heavy lane override the env
-  // `CLAWMEM_MERGE_GUARD_DRY_RUN` so operators can experiment with dry-run
-  // in the light lane without weakening heavy-lane guarantees.
-  const dryRun = forceEnforce
-    ? false
-    : process.env.CLAWMEM_MERGE_GUARD_DRY_RUN === "true";
 
   // Dry-run: preserve EXACT legacy behavior — return the first shortlist
   // hit (the pre-Ext-3 code iterated the SELECT rows in order and returned
@@ -1011,8 +1130,10 @@ export function findSimilarConsolidation(
       continue;
     }
 
-    if (!best || result.score > best.gateScore) {
-      best = { row: candidate.row, gateScore: result.score };
+    // Statements that differ in punctuation can score 1 too: the equal one goes first.
+    const gateScore = sameStatement(observation, candidate.row.observation) ? 2 : result.score;
+    if (!best || gateScore > best.gateScore) {
+      best = { row: candidate.row, gateScore };
     }
   }
 
@@ -1253,35 +1374,31 @@ Return ONLY the JSON array. /no_think`;
 
   if (!Array.isArray(parsed)) return stats;
 
+  const fixedPrompt = deductivePrompt([]);
   stats.drafted = parsed.length;
 
   const timestamp = isoNow();
   const dateStr = timestamp.slice(0, 10);
 
   for (const deduction of parsed) {
-    if (!deduction.conclusion || !Array.isArray(deduction.source_indices) || deduction.source_indices.length < 2) {
+    if (typeof deduction?.conclusion !== "string" || !Array.isArray(deduction.source_indices)) {
       stats.rejected++;
       stats.invalidIndexRejects++;
       continue;
     }
+    deduction.conclusion = stripLeadingMarks(deduction.conclusion).trim();
 
-    // Anti-parrot: reject a draft whose conclusion echoes the JSON skeleton's placeholder residue
-    // ({{...}} tokens / "clear deductive statement") before the expensive validator runs. Premises
-    // that are placeholder residue are filtered (non-fatal — the conclusion carries the deduction).
-    if (isSchemaPlaceholder(deduction.conclusion)) {
+    // Anti-parrot: reject a draft whose conclusion gives back the prompt before the expensive validator runs. Premises
+    // that do are filtered (non-fatal — the conclusion carries the deduction).
+    if (repeatsPrompt(deduction.conclusion, fixedPrompt)) {
       stats.rejected++;
       stats.placeholderRejects++;
       continue;
     }
-    if (Array.isArray(deduction.premises)) {
-      deduction.premises = deduction.premises.filter(p => typeof p === "string" && !isSchemaPlaceholder(p));
-    }
+    deduction.premises = (Array.isArray(deduction.premises) ? deduction.premises : [])
+      .filter(p => typeof p === "string" && !repeatsPrompt(p, fixedPrompt));
 
-    const sourceDocIds = [...new Set(
-      deduction.source_indices
-        .filter(i => i >= 1 && i <= recentObs.length)
-        .map(i => recentObs[i - 1]!.id)
-    )];
+    const sourceDocIds = citedIds(deduction.source_indices, recentObs);
 
     if (sourceDocIds.length < 2) {
       stats.rejected++;
@@ -1304,6 +1421,15 @@ Return ONLY the JSON array. /no_think`;
         facts: d.facts,
         narrative: d.narrative,
       }));
+
+    // A conclusion that one observation already states is no deduction, whether the draft cites that observation or credits
+    // others with it. Checked before the validator, which costs a call.
+    if (restatesOneObservation(deduction.conclusion, recentObs)) {
+      stats.rejected++;
+      stats.restatementRejects++;
+      console.log(`[deductive] rejected as a copy of one observation: "${deduction.conclusion.slice(0, 60)}..."`);
+      continue;
+    }
 
     const draft: DeductiveDraft = {
       conclusion: deduction.conclusion,
@@ -1351,6 +1477,13 @@ Return ONLY the JSON array. /no_think`;
       }
       continue;
     }
+    // The validator may reword the conclusion into what one observation says.
+    if (validation.conclusion && restatesOneObservation(validation.conclusion, recentObs)) {
+      stats.rejected++;
+      stats.restatementRejects++;
+      console.log(`[deductive] rejected as a copy of one observation: "${validation.conclusion.slice(0, 60)}..."`);
+      continue;
+    }
 
     stats.accepted++;
     if (validation.fallbackAccepted) {
@@ -1373,10 +1506,26 @@ Return ONLY the JSON array. /no_think`;
     //    via `contradicts` relations.
     //  - Else (no Jaccard matches at all) → insert as new.
     const existingDedups = store.db.prepare(`
-      SELECT id, title FROM documents
+      SELECT id, title, narrative FROM documents
       WHERE content_type = 'deductive' AND active = 1 AND ${notLegacyArtifactSql("documents")}
       ORDER BY created_at DESC LIMIT 20
-    `).all() as { id: number; title: string }[];
+    `).all() as { id: number; title: string; narrative: string | null }[];
+
+    // Word for word a stored conclusion, or one drawn that day from the same sources, in whatever order they were cited, and
+    // retired since (a forgotten deduction stays forgotten): no judge is needed.
+    const sourceSet = [...sourceDocIds].sort((a, b) => a - b);
+    const sameDay = store.db.prepare(`
+      SELECT narrative, source_doc_ids FROM documents
+      WHERE collection = '_clawmem' AND path GLOB ? AND content_type = 'deductive'
+    `).all(`deductions/${dateStr}-*`) as { narrative: string | null; source_doc_ids: string | null }[];
+    if (
+      existingDedups.some(d => sameStatement(d.narrative || d.title, deduction.conclusion)) ||
+      sameDay.some(d => sameStatement(d.narrative ?? "", deduction.conclusion) &&
+        safeParseDocIds(d.source_doc_ids).sort((a, b) => a - b).join() === sourceSet.join())
+    ) {
+      stats.dedupSkipped++;
+      continue;
+    }
 
     const conclusionWords = new Set(deduction.conclusion.toLowerCase().split(/\s+/).filter(w => w.length > 3));
     const jaccardDuplicates = existingDedups.filter(d => {
@@ -1491,16 +1640,19 @@ Return ONLY the JSON array. /no_think`;
       ``,
     ].join('\n');
 
-    const dedPath = `deductions/${dateStr}-${sourceDocIds.join('-')}.md`;
+    // The conclusion is part of the name: two conclusions from the same sources on one day are two documents.
+    const conclusionKey = hashContent(flatStatement(deduction.conclusion)).slice(0, 12);
+    const dedPath = `deductions/${dateStr}-${sourceSet.join('-')}-${conclusionKey}.md`;
     const { body: dedBody, hash } = normalizedContent(body);
 
     try {
-      store.insertContent(hash, dedBody, timestamp);
-      store.insertDocument("_clawmem", dedPath, deduction.conclusion.slice(0, 80), hash, timestamp, timestamp);
-
-      const doc = store.findActiveDocument("_clawmem", dedPath);
-      if (doc) {
-        store.updateDocumentMeta(doc.id, {
+      // One transaction: a failure on the way leaves no half-made document behind.
+      const doc = store.db.transaction(() => {
+        store.insertContent(hash, dedBody, timestamp);
+        store.insertDocument("_clawmem", dedPath, deduction.conclusion.slice(0, 80), hash, timestamp, timestamp);
+        const inserted = store.findActiveDocument("_clawmem", dedPath);
+        if (!inserted) throw new Error(`not found after its insert: ${dedPath}`);
+        store.updateDocumentMeta(inserted.id, {
           content_type: "deductive",
           confidence: 0.85,
         });
@@ -1511,69 +1663,69 @@ Return ONLY the JSON array. /no_think`;
         });
         // Store source provenance
         store.db.prepare(`UPDATE documents SET source_doc_ids = ? WHERE id = ?`)
-          .run(JSON.stringify(sourceDocIds), doc.id);
+          .run(JSON.stringify(sourceDocIds), inserted.id);
+        return inserted;
+      })();
+      // Create supporting edges in memory_relations
+      for (const sourceId of sourceDocIds) {
+        try {
+          store.db.prepare(`
+            INSERT OR IGNORE INTO memory_relations (source_id, target_id, relation_type, weight, created_at)
+            VALUES (?, ?, 'supporting', 0.85, datetime('now'))
+          `).run(sourceId, doc.id);
+        } catch { /* non-fatal */ }
+      }
 
-        // Create supporting edges in memory_relations
-        for (const sourceId of sourceDocIds) {
+      // Ext 2: If we kept this deduction because it contradicts one
+      // or more existing deductive docs, link them ALL via
+      // `contradicts` relations so operators can find every conflict
+      // via `SELECT * FROM memory_relations WHERE relation_type = 'contradicts'`.
+      // Uses the A-MEM convention plural form (P0-enforced).
+      if (contradictoryDuplicates.length > 0) {
+        const relStmt = store.db.prepare(
+          `INSERT OR IGNORE INTO memory_relations
+             (source_id, target_id, relation_type, weight, contradict_confidence, metadata, created_at)
+           VALUES (?, ?, 'contradicts', 0, ?, ?, datetime('now'))`
+        );
+        for (const contra of contradictoryDuplicates) {
           try {
-            store.db.prepare(`
-              INSERT OR IGNORE INTO memory_relations (source_id, target_id, relation_type, weight, created_at)
-              VALUES (?, ?, 'supporting', 0.85, datetime('now'))
-            `).run(sourceId, doc.id);
-          } catch { /* non-fatal */ }
-        }
-
-        // Ext 2: If we kept this deduction because it contradicts one
-        // or more existing deductive docs, link them ALL via
-        // `contradicts` relations so operators can find every conflict
-        // via `SELECT * FROM memory_relations WHERE relation_type = 'contradicts'`.
-        // Uses the A-MEM convention plural form (P0-enforced).
-        if (contradictoryDuplicates.length > 0) {
-          const relStmt = store.db.prepare(
-            `INSERT OR IGNORE INTO memory_relations
-               (source_id, target_id, relation_type, weight, contradict_confidence, metadata, created_at)
-             VALUES (?, ?, 'contradicts', 0, ?, ?, datetime('now'))`
-          );
-          for (const contra of contradictoryDuplicates) {
-            try {
-              // §J7: the contradicts-edge insert and its audit event commit or roll
-              // back together, referencing the candidate's committed precondition
-              // run — replacing the old swallowed-failure path for THIS decision.
-              store.db.transaction(() => {
-                relStmt.run(
-                  doc.id,
-                  contra.id,
-                  contra.confidence,
-                  JSON.stringify({ reason: contra.reason ?? "" })
-                );
-                insertJudgeEvent(store.db, {
-                  runId: contra.runId,
-                  eventType: "verdict",
-                  newRef: `doc:${doc.id}`,
-                  oldRef: `doc:${contra.id}`,
-                  relation: "contradiction",
-                  confidence: contra.confidence,
-                  action: "contradicts_edge",
-                });
-              })();
-              console.log(
-                `[deductive] contradiction linked: new #${doc.id} contradicts existing #${contra.id} ` +
-                  `(confidence=${contra.confidence.toFixed(2)})`
+            // §J7: the contradicts-edge insert and its audit event commit or roll
+            // back together, referencing the candidate's committed precondition
+            // run — replacing the old swallowed-failure path for THIS decision.
+            store.db.transaction(() => {
+              relStmt.run(
+                doc.id,
+                contra.id,
+                contra.confidence,
+                JSON.stringify({ reason: contra.reason ?? "" })
               );
-            } catch (e) {
-              // The edge AND its event rolled back together — the deduction itself
-              // still landed. Loud, not swallowed (§J7).
-              console.error(
-                `[deductive] contradicts-edge write failed (edge + audit event rolled back) ` +
-                  `for new #${doc.id} vs existing #${contra.id}: ${e instanceof Error ? e.message : String(e)}`,
-              );
-            }
+              insertJudgeEvent(store.db, {
+                runId: contra.runId,
+                eventType: "verdict",
+                newRef: `doc:${doc.id}`,
+                oldRef: `doc:${contra.id}`,
+                relation: "contradiction",
+                confidence: contra.confidence,
+                action: "contradicts_edge",
+              });
+            })();
+            console.log(
+              `[deductive] contradiction linked: new #${doc.id} contradicts existing #${contra.id} ` +
+                `(confidence=${contra.confidence.toFixed(2)})`
+            );
+          } catch (e) {
+            // The edge AND its event rolled back together — the deduction itself
+            // still landed. Loud, not swallowed (§J7).
+            console.error(
+              `[deductive] contradicts-edge write failed (edge + audit event rolled back) ` +
+                `for new #${doc.id} vs existing #${contra.id}: ${e instanceof Error ? e.message : String(e)}`,
+            );
           }
         }
-
-        stats.created++;
-        console.log(`[deductive] Created: "${deduction.conclusion.slice(0, 60)}..." from ${sourceDocIds.length} sources`);
       }
+
+      stats.created++;
+      console.log(`[deductive] Created: "${deduction.conclusion.slice(0, 60)}..." from ${sourceDocIds.length} sources`);
     } catch (err) {
       console.error(`[deductive] Failed to create deduction:`, err);
     }
@@ -1751,22 +1903,23 @@ export async function runConsolidation(
     // Count unconsolidated observations
     const count = store.db.prepare(`
       SELECT COUNT(*) as cnt FROM documents
-      WHERE active = 1 AND content_type = 'observation' AND facts IS NOT NULL
+      WHERE active = 1 AND invalidated_at IS NULL AND content_type = 'observation' AND facts IS NOT NULL
         AND id NOT IN (
           SELECT value FROM (
             SELECT json_each.value as value
             FROM consolidated_observations co, json_each(co.source_doc_ids)
             WHERE co.status = 'active'
+              AND co.id NOT IN (SELECT value FROM json_each(?))   -- the pass retires these first
           )
         )
-    `).get() as { cnt: number };
+    `).get(JSON.stringify(echoedPatterns(store).map(p => p.id))) as { cnt: number };
 
     return { clustersFound: count.cnt, observationsCreated: 0 };
   }
 
-  const before = store.db.prepare(`SELECT COUNT(*) as cnt FROM consolidated_observations WHERE status = 'active'`).get() as { cnt: number };
+  const last = store.db.prepare(`SELECT COALESCE(MAX(id), 0) AS id FROM consolidated_observations`).get() as { id: number };
   await consolidateObservations(store, llm);
-  const after = store.db.prepare(`SELECT COUNT(*) as cnt FROM consolidated_observations WHERE status = 'active'`).get() as { cnt: number };
+  const created = store.db.prepare(`SELECT COUNT(*) AS cnt FROM consolidated_observations WHERE id > ? AND status = 'active'`).get(last.id) as { cnt: number };
 
-  return { clustersFound: 0, observationsCreated: after.cnt - before.cnt };
+  return { clustersFound: 0, observationsCreated: created.cnt };
 }

@@ -16,6 +16,7 @@
  */
 
 import type { Store } from "./store.ts";
+import { stripLeadingMarks } from "./text-policy.ts";
 
 // =============================================================================
 // Config — dual-threshold merge safety
@@ -187,6 +188,84 @@ export function normalizedCosine3Gram(a: string, b: string): number {
   return dot / (ma * mb);
 }
 
+/** At or above this 3-gram cosine, one statement is a near-verbatim copy of the other (see `isNearCopy`). */
+const NEAR_COPY_SCORE = 0.9;
+
+/** Numbers with their sign, comparisons and negations: a few characters that turn a statement into another one. */
+const MATERIAL_MARKS = /(?<![\p{L}\p{N}])-\p{Nd}+(?:[.,:]\p{Nd}+)*|\p{Nd}+(?:[.,:]\p{Nd}+)*|[<>]=?|[≤≥≠]|[!=]=|=|\b(?:not|no|never|none|without|cannot)\b|n['’]t\b/giu;
+
+/** What a model puts around a statement it copies: list and quote marks before it, a source note behind it. */
+const LIST_MARK = /^(?:[-*>•]\s+|\d+[.)]\s+|\[\d+\]\s*)+/u;
+const SOURCE_NOTE = /\[\d+(?:\s*,\s*\d+)*\]|\((?:sources?|observations?):?\s+[\d,\s]+(?:and\s+\d+)?\)/giu;
+/** The notes at the end. The first one stands behind a space: `rows()[0]` and `matrix[0][0]` end in no note. */
+const SOURCE_NOTES = new RegExp(`\\s((?:(?:${SOURCE_NOTE.source})\\s*)+)[.]?$`, "iu");
+
+const normalised = (s: string) => s.normalize("NFKC").replace(/\u2212/g, "-").trim();
+
+/**
+ * A reply's statement as written, and with the marks around it taken off one by one: `… must return [1, 2] [1]` can end in
+ * its own array and a source note. For replies only; a source is compared as it is.
+ */
+function unwrappings(s: string): string[] {
+  const written = normalised(s);
+  const unlisted = written.replace(LIST_MARK, "");
+  return (unlisted === written ? [written] : [written, unlisted]).flatMap(t => {
+    const run = t.match(SOURCE_NOTES);
+    if (!run) return [t];
+    const head = t.slice(0, run.index);
+    const notes = run[1]!.match(SOURCE_NOTE)!;
+    return [t, ...notes.map((_, i) => [head, ...notes.slice(0, notes.length - 1 - i)].join(" "))];
+  });
+}
+
+/** A reply's statement without any of the marks around it. */
+export function bareStatement(s: string): string {
+  return unwrappings(s).at(-1)!;
+}
+
+const lettersOf = (bare: string) => bare.toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, "");
+const marksOf = (bare: string) => (bare.toLowerCase().match(MATERIAL_MARKS) ?? []).join(" ");
+
+/**
+ * True when `statement` is the text of `source`, but for case, spacing, a final stop and the marks a model puts around a
+ * copy: enough to say that the source supports it.
+ */
+export function isSameWording(statement: string, source: string): boolean {
+  const flat = (s: string) => normalised(s).toLowerCase().replace(/\s+/g, " ").replace(/[.。]$/, "");
+  return flat(source) !== "" && unwrappings(statement).some(s => flat(s) === flat(source));
+}
+
+/**
+ * True when `statement` is a near-verbatim copy of `source`: nearly the same letters and digits, whatever the script and the
+ * punctuation, and exactly the same numbers, comparisons and negations in the same order. It answers "was this copied?",
+ * not "do these agree?": one changed word can turn the meaning round. The merge gate's normalisation below keeps `a-z0-9`
+ * only, so there two unrelated Japanese titles that share one Latin word read as equal.
+ */
+export function isNearCopy(statement: string, source: string): boolean {
+  const of = normalised(source);
+  const lo = lettersOf(of);
+  return unwrappings(statement).some(s => {
+    const ls = lettersOf(s);
+    if (ls === "" || lo === "" || marksOf(s) !== marksOf(of)) return false;
+    if (ls === lo) return true;
+    const ts = trigramCounts(ls);
+    const to = trigramCounts(lo);
+    let dot = 0;
+    for (const [gram, count] of ts) dot += count * (to.get(gram) ?? 0);
+    return dot / (magnitude(ts) * magnitude(to)) >= NEAR_COPY_SCORE;
+  });
+}
+
+/** Two statements that differ at most in their whitespace. */
+export function sameStatement(a: string, b: string): boolean {
+  return flatStatement(a) === flatStatement(b);
+}
+
+/** A statement on one line, without leading byte-order marks. */
+export function flatStatement(s: string): string {
+  return stripLeadingMarks(s).replace(/\s+/g, " ").trim();
+}
+
 function normalizeForTrigram(s: string): string {
   return s
     .toLowerCase()
@@ -294,7 +373,8 @@ export function passesMergeSafety(
   existingText: string,
   existingSourceDocIds: number[]
 ): MergeSafetyResult {
-  const score = normalizedCosine3Gram(candidateText, existingText);
+  // Equal statements score 1 in every script: the cosine keeps `a-z0-9` only and rates two equal Japanese ones 0.
+  const score = sameStatement(candidateText, existingText) ? 1 : normalizedCosine3Gram(candidateText, existingText);
 
   const candEnt = extractSourceDocEntities(store, candidateSourceDocIds);
   const existEnt = extractSourceDocEntities(store, existingSourceDocIds);

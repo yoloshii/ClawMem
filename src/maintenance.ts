@@ -78,6 +78,15 @@ const DEFAULT_CONFIG: Required<Omit<HeavyMaintenanceConfig, "workerName" | "cloc
   leaseTtlMs: 10 * 60 * 1000,
 };
 
+/**
+ * The configuration with the default for every field that is unset. A field that is present but `undefined` replaces its
+ * default when it is spread over it, and an interval of `undefined` is a timer of 1 ms.
+ */
+function withDefaults(cfg: HeavyMaintenanceConfig) {
+  const set = Object.fromEntries(Object.entries(cfg).filter(([, v]) => v !== undefined));
+  return { ...DEFAULT_CONFIG, ...set } as typeof DEFAULT_CONFIG & HeavyMaintenanceConfig;
+}
+
 const DEFAULT_WORKER_NAME = "heavy-maintenance";
 
 /**
@@ -89,26 +98,21 @@ const DEFAULT_WORKER_NAME = "heavy-maintenance";
  */
 export function parseHeavyLaneConfigFromEnv(): HeavyMaintenanceConfig {
   return {
-    intervalMs: Bun.env.CLAWMEM_HEAVY_LANE_INTERVAL
-      ? parseInt(Bun.env.CLAWMEM_HEAVY_LANE_INTERVAL, 10)
-      : undefined,
-    windowStartHour: Bun.env.CLAWMEM_HEAVY_LANE_WINDOW_START
-      ? parseInt(Bun.env.CLAWMEM_HEAVY_LANE_WINDOW_START, 10)
-      : null,
-    windowEndHour: Bun.env.CLAWMEM_HEAVY_LANE_WINDOW_END
-      ? parseInt(Bun.env.CLAWMEM_HEAVY_LANE_WINDOW_END, 10)
-      : null,
-    maxContextUsagesPer10m: Bun.env.CLAWMEM_HEAVY_LANE_MAX_USAGES
-      ? parseInt(Bun.env.CLAWMEM_HEAVY_LANE_MAX_USAGES, 10)
-      : undefined,
-    staleObservationLimit: Bun.env.CLAWMEM_HEAVY_LANE_OBS_LIMIT
-      ? parseInt(Bun.env.CLAWMEM_HEAVY_LANE_OBS_LIMIT, 10)
-      : undefined,
-    staleDeductiveLimit: Bun.env.CLAWMEM_HEAVY_LANE_DED_LIMIT
-      ? parseInt(Bun.env.CLAWMEM_HEAVY_LANE_DED_LIMIT, 10)
-      : undefined,
+    intervalMs: wholeNumber(Bun.env.CLAWMEM_HEAVY_LANE_INTERVAL),
+    windowStartHour: wholeNumber(Bun.env.CLAWMEM_HEAVY_LANE_WINDOW_START) ?? null,
+    windowEndHour: wholeNumber(Bun.env.CLAWMEM_HEAVY_LANE_WINDOW_END) ?? null,
+    maxContextUsagesPer10m: wholeNumber(Bun.env.CLAWMEM_HEAVY_LANE_MAX_USAGES),
+    staleObservationLimit: wholeNumber(Bun.env.CLAWMEM_HEAVY_LANE_OBS_LIMIT),
+    staleDeductiveLimit: wholeNumber(Bun.env.CLAWMEM_HEAVY_LANE_DED_LIMIT),
     useSurprisalSelector: Bun.env.CLAWMEM_HEAVY_LANE_SURPRISAL === "true",
   };
+}
+
+/** The value of a numeric variable, or undefined when it is unset or not a whole number a timer can take (2^31 - 1 ms). */
+function wholeNumber(raw: string | undefined): number | undefined {
+  if (!raw || !/^\s*\d+\s*$/.test(raw)) return undefined;
+  const n = Number(raw);
+  return n <= 2_147_483_647 ? n : undefined;
 }
 
 // =============================================================================
@@ -277,7 +281,7 @@ export function shouldRunHeavyMaintenance(
   now: Date,
   cfg: HeavyMaintenanceConfig = {},
 ): { run: boolean; reason?: string } {
-  const merged = { ...DEFAULT_CONFIG, ...cfg };
+  const merged = withDefaults(cfg);
   if (!isInQuietWindow(now, merged.windowStartHour, merged.windowEndHour)) {
     return { run: false, reason: "outside_window" };
   }
@@ -375,7 +379,7 @@ export async function runHeavyMaintenanceTick(
   llm: LlamaCpp,
   cfg: HeavyMaintenanceConfig = {},
 ): Promise<MaintenanceRunSummary[]> {
-  const merged = { ...DEFAULT_CONFIG, ...cfg };
+  const merged = withDefaults(cfg);
   const workerName = cfg.workerName ?? DEFAULT_WORKER_NAME;
   const clock = cfg.clock ?? (() => toDate(epochNow()));
   const results: MaintenanceRunSummary[] = [];
@@ -485,6 +489,7 @@ export async function runHeavyMaintenanceTick(
             unsupportedRejects: stats.unsupportedRejects,
             emptyRejects: stats.emptyRejects,
             placeholderRejects: stats.placeholderRejects,
+            restatementRejects: stats.restatementRejects,
             dedupSkipped: stats.dedupSkipped,
             validatorFallbackAccepts: stats.validatorFallbackAccepts,
           },
@@ -548,7 +553,7 @@ export function startHeavyMaintenanceWorker(
   llm: LlamaCpp,
   cfg: HeavyMaintenanceConfig = {},
 ): () => Promise<void> {
-  const merged = { ...DEFAULT_CONFIG, ...cfg };
+  const merged = withDefaults(cfg);
   // Clamp interval to minimum 30 seconds so buggy configs can't pin the CPU.
   const interval = Math.max(30_000, merged.intervalMs);
 

@@ -145,6 +145,10 @@ llama-server -m qmd-query-expansion-1.7B-q4_k_m.gguf \
 
 For better entity-extraction quality, point `CLAWMEM_LLM_URL` at a 7B+ model or cloud API before documents are first indexed: `reindex --enrich` does not re-extract unchanged documents (see [../internals/entity-resolution.md](../internals/entity-resolution.md#enrichment-lifecycle)).
 
+The background consolidation worker needs a stronger model too. On 42 groups of recorded observations the stock 1.7B model returned 37 patterns,
+each a copy or near-copy of one observation's title; of 36 deductions it drafted, 22 copied one observation and 8 were stored. The worker refuses such copies (v0.43.10), so
+with the stock model it stores no pattern worth the name and few deductions. On 9 of those groups `claude-haiku-5-5` wrote 35 patterns, none of them a copy.
+
 ## Contradiction judge
 
 **Capability floor, stated plainly:** the stock query-expansion model above cannot do
