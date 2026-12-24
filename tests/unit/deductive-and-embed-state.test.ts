@@ -16,18 +16,18 @@ import {
 } from "../../src/memory.ts";
 
 describe("deductive content type", () => {
-  it("has infinite half-life (never decays)", () => {
-    expect(HALF_LIVES["deductive"]).toBe(Infinity);
+  it("has a finite half-life of 90 days (v0.44.0; it never decayed before)", () => {
+    expect(HALF_LIVES["deductive"]).toBe(90);
   });
 
   it("has 0.85 confidence baseline (same as decision)", () => {
     expect(TYPE_BASELINES["deductive"]).toBe(0.85);
   });
 
-  it("recencyScore returns 1.0 regardless of age", () => {
+  it("recencyScore falls with age", () => {
     const ancient = new Date("2020-01-01");
     const score = recencyScore(ancient, "deductive");
-    expect(score).toBe(1.0);
+    expect(score).toBeLessThan(0.01);
   });
 
   it("is in the ContentType union", () => {
@@ -41,12 +41,11 @@ describe("deductive content type", () => {
 
   it("is decay-exempt in confidenceScore", () => {
     // Deductive docs should not have attention decay applied
-    const ancient = new Date("2020-01-01");
     const lastAccessed = new Date("2020-06-01");
     const now = new Date("2026-04-08");
 
-    const score = confidenceScore("deductive", ancient, 5, now, lastAccessed);
-    // Should be close to baseline * recency (1.0) * accessBoost, no attention decay
+    const score = confidenceScore("deductive", now, 5, now, lastAccessed);
+    // Should be close to baseline * recency (1.0 when fresh) * accessBoost, no attention decay
     expect(score).toBeGreaterThan(0.7);
   });
 });

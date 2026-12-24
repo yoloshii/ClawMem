@@ -4,6 +4,47 @@ For upgrade instructions (migration steps, opt-in features, verification command
 
 ---
 
+## v0.44.0 — deductions can come from a stronger model, and they fade
+
+The background workers draw deductions from recent notes. The stock 1.7B model cannot do that: since v0.43.10 its copies are refused, and little is left. In a test on
+40 groups of recorded notes it stored 12, and none of them was both new and supported. A model of its own can now write them.
+
+### What changed
+
+- **`CLAWMEM_DEDUCTION_PROVIDER`** (`src/deduction-writer.ts`): `claude-cli`, `anthropic` or `openai`, with `_MODEL`, `_URL` and `_API_KEY`; `claude-haiku-5-5` is the default model of
+  the two Claude routes. `off` stops new deductions. Unset, the LLM behind `CLAWMEM_LLM_URL` writes and checks them as before. The setting uses the contradiction judge's transport and is independent
+  of the judge's own.
+- **Its own prompt.** The writer sees the notes oldest first with their dates, and is told to write only what follows from several notes and will still help in weeks: no work status, no note numbers,
+  nothing to fill the list. A conclusion that points to a note by its number is refused.
+- **No check by the stock model, and no fallback to it.** The 1.7B validator accepted everything in tests and cut 19 of 114 longer texts short. The deterministic checks stay (two sources, copies, foreign
+  names, duplicates). A call without an answer, a refusal or a malformed reply writes nothing, and a later pass asks again.
+- **The same selection of notes is sent once** per process, also when both lanes pick it, and a worker that stops ends its running call.
+- **A source forgotten, archived or rewritten while a model answers** no longer gets a deduction, whichever model wrote it.
+- **Deductions fade**: their half-life is 90 days. They never decayed, and this changes the rank of stored ones for every user.
+- `clawmem doctor` names the model that writes deductions, a configuration error, and a writer whose last three calls or more brought no answer. The heavy lane's journal says when deductions are off or misconfigured.
+- **Judge**: a `claude -p` reply is decoded once at its end; a character split over two chunks came out damaged. On the HTTP routes a reply that ends in a refusal, a filter, an error, a tool call or a full context window is no answer, whatever its text.
+- **Tests:** `tests/unit/deduction-writer.test.ts`.
+- **Docs:** `docs/guides/inference-services.md` (deduction writer), `docs/guides/upgrading.md`, `docs/guides/systemd-services.md`, `docs/reference/configuration.md`,
+  `docs/concepts/architecture.md`, `docs/concepts/composite-scoring.md`, `README.md`, `AGENTS.md`, `SKILL.md`.
+
+### Measured
+
+`claude-haiku-5-5` through `claude-cli`, 40 calls of 20 recorded notes that had no part in writing the prompt: 98 deductions stored. Of 30 read against their sources, 24 were new and
+supported, 3 added little, 3 were not supported. The scores are another AI model's; it read them mixed with unmarked outputs of an earlier prompt, and fixed its scores before the origin was shown. A call took 27 s at the median and 42 s at most.
+The `anthropic` and `openai` routes were not measured.
+
+### Upgrading
+
+Restart `clawmem watch` and `clawmem serve`, and reconnect open sessions. No schema change. See [upgrading](docs/guides/upgrading.md).
+
+### Verification
+
+- Full suite on Bun 1.3.14 and on 1.4.2: 5,024 pass, 0 fail, 3 todo on each (each file in its own process, 30 s per test). No new type errors.
+- A cross-model adversarial review of the code, tests and docs, seven turns to zero remaining findings (18 → 12 → 7 → 1 → 0, then 2 → 0 after a late change). Two older limits of the
+  background workers came up and are not part of this release: they assume one store per process, and a very long tick can outlive its 10-minute lease.
+- 79 deliberate breakages of the new code: the tests catch 77. The other two change nothing.
+- Six live `claude-haiku-5-5` calls on the final reply rules, and the contradiction judge's smoke test on `claude-sonnet-5-6` after the change to their shared transport.
+
 ## v0.43.10 — the consolidation worker stores no copies, and loses no second deduction
 
 Faults of the background consolidation worker (off by default). The first three were found on a long-running vault, the last one in review:

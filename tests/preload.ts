@@ -23,6 +23,8 @@ delete process.env.INDEX_PATH;
 delete process.env.CLAWMEM_API_TOKEN;
 delete process.env.CLAWMEM_ALLOWED_HOSTS;
 delete process.env.CLAWMEM_ALLOWED_ORIGINS;
+// A deduction writer of the shell would answer (and be paid) in place of a test's fake LLM (v0.44.0).
+for (const name of ["PROVIDER", "MODEL", "URL", "API_KEY"]) delete process.env[`CLAWMEM_DEDUCTION_${name}`];
 (globalThis as { __clawmemTestConfigDir?: string }).__clawmemTestConfigDir = configDir;
 
 const keepIsolated = () => {

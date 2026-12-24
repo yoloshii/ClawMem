@@ -29,7 +29,7 @@ ClawMem turns your markdown notes, project docs, and research dumps into persist
 - **Infers causal relationships** between facts extracted from session observations
 - **Detects contradictions** between new and prior decisions, auto-decaying superseded ones — when a contradiction **judge** is configured (`CLAWMEM_JUDGE_*`, v0.29.0; disabled otherwise) (with an additional merge-time contradiction gate in the consolidation worker that blocks cross-observation contradictions before they land, v0.7.1)
 - **Guards against cross-entity merges** during consolidation — name-aware dual-threshold merge safety compares entity anchors before merging similar observations, preventing "Alice decided X" from merging into "Bob decided X" (v0.7.1)
-- **Prevents context bleed in derived insights** — the Phase 3 deductive synthesis pipeline validates every draft against an anti-contamination wrapper (deterministic entity contamination check + LLM validator + dedupe) before writing cross-session deductive observations (v0.7.1)
+- **Prevents context bleed in derived insights** — the Phase 3 deductive synthesis pipeline validates every draft against an anti-contamination wrapper (deterministic entity contamination check + LLM validator, or a stronger [writer model](docs/guides/inference-services.md#deduction-writer) + dedupe) before writing cross-session deductive observations (v0.7.1)
 - **Frames surfaced facts as background knowledge** — `context-surfacing` wraps injected content in `<instruction>` + `<facts>` + `<relationships>` blocks, telling the model to treat facts as already-known and exposing memory-graph edges between surfaced docs directly in-prompt (v0.7.1)
 - **Injects knowledge-graph facts as structured triples** — when the user's prompt mentions entities already known to the vault, `context-surfacing` resolves them via a three-path prompt-only extractor (canonical IDs, proper nouns, lowercased n-grams), queries the SPO graph for current-state triples, and appends a `<vault-facts>` block of raw `subject predicate object` lines to `<vault-context>` — off for `speed`, 200 tokens on `balanced`, 250 on `deep`, token-truncated at the triple boundary (v0.9.0)
 - **Session-scoped focus topic** — `clawmem focus set "<topic>" --session-id <id>` writes a per-session focus file used as a snippet-selection intent: surfaced docs prefer sentences matching the topic. Presentation only since v0.38.0 — a focus never changes expansion, reranking, scoring, ordering, or the surfaced set — session-isolated, fail-open, never writes to SQLite or lifecycle columns (v0.9.0, narrowed v0.38.0)
@@ -691,7 +691,7 @@ For WHY and ENTITY queries, the search pipeline expands results through the memo
 | Type | Half-life | Baseline | Notes |
 |---|---|---|---|
 | `decision` | 180d | 0.85 | Very slow ranking decay (§36.11) — silently-abandoned decisions stop winning ranking; attention-decay-exempt; lifecycle policy separate |
-| `deductive` | ∞ | 0.85 | Never decays — cross-session derived insights with source provenance |
+| `deductive` | 90 days | 0.85 | Cross-session derived insights with source provenance; finite since v0.44.0, because what held for one week's notes can stop being true |
 | `preference` | ∞ | 0.80 | Never decays — user preferences are durable facts |
 | `hub` | ∞ | 0.80 | Never decays |
 | `antipattern` | ∞ | 0.75 | Never decays — accumulated negative patterns persist |
@@ -820,6 +820,7 @@ A surfaced note gets `access_count + 1` when a turn it was injected into names i
 | `CLAWMEM_JUDGE_API_KEY` | (none) | **v0.29.0.** Bearer / `x-api-key` for the judge endpoint. On `anthropic`, falls back to `ANTHROPIC_API_KEY`. |
 | `CLAWMEM_JUDGE_NO_THINK` | `false` | **v0.29.0.** Append `/no_think` on the judge lane (only useful for a local Qwen-family judge on the `openai` lane). |
 | `CLAWMEM_JUDGE_STRUCTURED` | lane-specific | **v0.29.0.** Schema-constrained judge output. Default `false` on `openai` (endpoint support varies), `true` on `anthropic`/`claude-cli`. Set explicitly to override. |
+| `CLAWMEM_DEDUCTION_PROVIDER` | `default` | **v0.44.0.** The model that writes the background workers' deductions: `default` (the LLM behind `CLAWMEM_LLM_URL`; the stock model mostly copies single notes), `claude-cli`, `anthropic`, `openai`, or `off`. With `_MODEL` (default `claude-haiku-5-5` on the two Claude routes), `_URL` and `_API_KEY`. Data-egress note: the writer receives the notes. [Guide](docs/guides/inference-services.md#deduction-writer). |
 | `CLAWMEM_RERANK_URL` | `http://localhost:8090` | Reranker server URL. Without it, falls to `node-llama-cpp` (if allowed). |
 | `CLAWMEM_RERANK_API_KEY` | (none) | Bearer token for an authenticated remote reranker endpoint. Independent of the embed and LLM keys. |
 | `CLAWMEM_NO_LOCAL_MODELS` | `false` | Block `node-llama-cpp` from auto-downloading GGUF models. Set `true` for remote-only setups where you want fail-fast on unreachable endpoints. Since v0.43.5 `clawmem embed` first waits for a self-hosted embedding server under this setting (`CLAWMEM_EMBED_WAIT_SEC`). |

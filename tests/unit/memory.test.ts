@@ -169,10 +169,9 @@ describe("decision half-life (§36.11)", () => {
     expect(reAccessed).toBeGreaterThan(unaccessed);
   });
 
-  it("the other Infinity types are untouched — decision is the odd one out", () => {
+  it("the other Infinity types are untouched — decision and, since v0.44.0, deductive are the odd ones out", () => {
     const old = new Date("2020-01-01");
     expect(recencyScore(old, "preference", NOW)).toBe(1.0);
-    expect(recencyScore(old, "deductive", NOW)).toBe(1.0);
     expect(recencyScore(old, "hub", NOW)).toBe(1.0);
     expect(recencyScore(old, "antipattern", NOW)).toBe(1.0);
   });

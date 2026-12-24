@@ -46,8 +46,11 @@ export type JudgeResult =
 
 export type Judge = {
   descriptor: JudgeDescriptor;
-  judge(req: JudgeRequest, opts?: { signal?: AbortSignal }): Promise<JudgeResult>;
+  judge(req: JudgeRequest, opts?: JudgeCallOptions): Promise<JudgeResult>;
 };
+
+/** `effort` applies to `claude -p`, `maxTokens` to the two HTTP lanes. Unset, each lane keeps the judge's own values. */
+export type JudgeCallOptions = { signal?: AbortSignal; timeoutMs?: number; maxTokens?: number; effort?: "low" | "medium" | "high" };
 
 export type JudgeResolution =
   | { status: "unconfigured" }
@@ -269,11 +272,11 @@ function makeOpenAiLane(config: ResolvedConfig, deps: JudgeDeps): Judge {
         system: req.system,
         user: req.user,
         schema: config.structured ? req.schema : undefined,
-        maxTokens: 800,
+        maxTokens: opts.maxTokens ?? 800,
         temperature: 0.3,
       };
       const result = await transport.generateJudgeChat(wire, {
-        signal: timeoutSignal(HTTP_TIMEOUT_MS, opts.signal),
+        signal: timeoutSignal(opts.timeoutMs ?? HTTP_TIMEOUT_MS, opts.signal),
       });
       return mapJudgeChatResult(result);
     },
@@ -298,7 +301,7 @@ function makeAnthropicLane(config: ResolvedConfig, deps: JudgeDeps): Judge {
       // max_tokens — the cap is bounded headroom, truncation is a typed reject.
       const body: Record<string, unknown> = {
         model: config.model,
-        max_tokens: ANTHROPIC_MAX_TOKENS,
+        max_tokens: opts.maxTokens ?? ANTHROPIC_MAX_TOKENS,
         system: req.system,
         messages: [{ role: "user", content: req.user }],
       };
@@ -314,7 +317,7 @@ function makeAnthropicLane(config: ResolvedConfig, deps: JudgeDeps): Judge {
             "anthropic-version": ANTHROPIC_VERSION,
           },
           body: JSON.stringify(body),
-          signal: timeoutSignal(HTTP_TIMEOUT_MS, opts.signal),
+          signal: timeoutSignal(opts.timeoutMs ?? HTTP_TIMEOUT_MS, opts.signal),
         });
         if (!resp.ok) {
           const detail = await resp.text().catch(() => resp.statusText);
@@ -325,6 +328,10 @@ function makeAnthropicLane(config: ResolvedConfig, deps: JudgeDeps): Judge {
           stop_reason?: string;
           model?: string;
         };
+        // Endings that are known not to be an answer. An unknown word from a proxy is read as before.
+        if (["refusal", "pause_turn", "tool_use", "model_context_window_exceeded", "error"].includes(data.stop_reason ?? "")) {
+          return { ok: false, reason: "unavailable", detail: `the reply ended with stop_reason ${data.stop_reason}` };
+        }
         const text = (data.content ?? [])
           .filter(b => b.type === "text" && typeof b.text === "string")
           .map(b => b.text as string)
@@ -375,6 +382,7 @@ function makeClaudeCliLane(config: ResolvedConfig, deps: JudgeDeps): Judge {
           "--no-session-persistence",
           "--output-format", "text",
         ];
+        if (opts.effort) args.push("--effort", opts.effort);
         if (config.structured && req.schema) {
           args.push("--json-schema", JSON.stringify(req.schema));
         }
@@ -421,17 +429,19 @@ function makeClaudeCliLane(config: ResolvedConfig, deps: JudgeDeps): Judge {
           // Reap via `close`; settle anyway if the killed group never reports.
           fallbackTimer = setTimeout(() => done(pendingKillResult!), 2_000);
         };
+        const limitMs = opts.timeoutMs ?? CLI_TIMEOUT_MS;
         const timer = setTimeout(() => {
-          killTree("timeout", `claude -p exceeded ${CLI_TIMEOUT_MS}ms`);
-        }, CLI_TIMEOUT_MS);
+          killTree("timeout", `claude -p exceeded ${limitMs}ms`);
+        }, limitMs);
         opts.signal?.addEventListener("abort", onAbort, { once: true });
         // An abort raised DURING spawnImpl fires no listener (it wasn't installed
         // yet) — recheck once the listener exists and take the same kill path.
         if (opts.signal?.aborted) onAbort();
 
-        let stdout = "";
+        // Decoded once at the end: a chunk can split a UTF-8 character.
+        const stdout: Buffer[] = [];
         let stderr = "";
-        child.stdout?.on("data", (d: Buffer) => { stdout += d.toString(); });
+        child.stdout?.on("data", (d: Buffer) => { stdout.push(Buffer.from(d)); });
         child.stderr?.on("data", (d: Buffer) => { stderr += d.toString(); });
         child.on("error", (error: Error) => {
           clearTimeout(timer);
@@ -443,7 +453,7 @@ function makeClaudeCliLane(config: ResolvedConfig, deps: JudgeDeps): Judge {
           if (pendingKillResult) {
             done(pendingKillResult);
           } else if (code === 0) {
-            done({ ok: true, text: stdout, model: config.model, truncated: false });
+            done({ ok: true, text: Buffer.concat(stdout).toString("utf8"), model: config.model, truncated: false });
           } else {
             done({ ok: false, reason: "unavailable", detail: `claude -p exit ${code}: ${stderr.slice(0, 300)}` });
           }

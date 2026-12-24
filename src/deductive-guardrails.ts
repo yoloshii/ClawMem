@@ -369,7 +369,7 @@ Do not include any other text. /no_think`;
  */
 export async function validateDeductiveDraft(
   store: Store,
-  llm: LLM,
+  llm: LLM | null,
   draft: DeductiveDraft,
   sourceDocs: DocLike[],
   candidatePool: DocLike[]
@@ -400,6 +400,9 @@ export async function validateDeductiveDraft(
       contaminationMethod: contamination.method,
     };
   }
+
+  // A configured deduction writer is not checked by the stock model: the deterministic checks above are its gate.
+  if (!llm) return { accepted: true, conclusion: draft.conclusion, premises: draft.premises };
 
   // LLM validation / refinement
   const evidence = collectRelevantEvidence(sourceDocs, draft);

@@ -148,6 +148,7 @@ For better entity-extraction quality, point `CLAWMEM_LLM_URL` at a 7B+ model or 
 The background consolidation worker needs a stronger model too. On 42 groups of recorded observations the stock 1.7B model returned 37 patterns,
 each a copy or near-copy of one observation's title; of 36 deductions it drafted, 22 copied one observation and 8 were stored. The worker refuses such copies (v0.43.10), so
 with the stock model it stores no pattern worth the name and few deductions. On 9 of those groups `claude-haiku-5-5` wrote 35 patterns, none of them a copy.
+For the deductions alone there is a setting of its own (v0.44.0): the [deduction writer](#deduction-writer). Patterns still use `CLAWMEM_LLM_URL`.
 
 ## Contradiction judge
 
@@ -234,6 +235,46 @@ per-request nonce fencing and is never passed as instructions, but it does leave
 designed contradiction must be detected, an unrelated control must come back empty, the
 merge single-pair contract must be actionable). It is an installation check, not capability
 certification — precision is measured from your vault's audit rows.
+
+## Deduction writer
+
+With the background workers on (`CLAWMEM_ENABLE_CONSOLIDATION`, `CLAWMEM_HEAVY_LANE`), ClawMem draws deductions: conclusions that
+follow from two or three recent decisions, preferences, milestones and problems together. By default the LLM behind
+`CLAWMEM_LLM_URL` writes them, and the stock 1.7B model is not up to it. Since v0.44.0 another model can do only this job:
+
+| Variable | Default | Effect |
+|---|---|---|
+| `CLAWMEM_DEDUCTION_PROVIDER` | `openai` when `_URL` is set, else `default` | `default` (the LLM behind `CLAWMEM_LLM_URL`) \| `claude-cli` \| `anthropic` \| `openai` \| `off` (no new deductions). |
+| `CLAWMEM_DEDUCTION_MODEL` | `claude-haiku-5-5` on `claude-cli` and `anthropic` | **Required** on `openai`. |
+| `CLAWMEM_DEDUCTION_URL` | (none) | Endpoint base URL. Required on `openai`. |
+| `CLAWMEM_DEDUCTION_API_KEY` | (none) | Bearer / `x-api-key`. On `anthropic`, falls back to `ANTHROPIC_API_KEY`. |
+
+```bash
+export CLAWMEM_DEDUCTION_PROVIDER=claude-cli   # your Claude Code subscription, no API key
+```
+
+Set it for the process that hosts the workers, usually the watcher's systemd unit, and restart that process. The three routes are
+the [contradiction judge](#contradiction-judge)'s; the two settings are independent.
+
+**What changes with a configured writer:**
+- It gets a prompt of its own: the notes oldest first with their dates, and the order to write only what will still help in
+  weeks. Zero to three deductions per call.
+- The stock model does not check its text. That validator accepted everything in our tests and cut 19 of 114 longer texts short. The
+  deterministic checks stay: at least two sources, no copy of one note, no name that only an uncited note holds, no
+  duplicate. They do not prove a conclusion right, so treat a deduction as a lead and look at the sources it lists.
+- A call that fails, is refused, or whose reply is cut or malformed writes nothing, and a later pass asks again with the notes it then selects. It
+  never falls back to the stock model. `clawmem doctor` names a configuration error, which stops deductions, and warns for a week when the last three calls or more brought no answer.
+- A process does not send the same selection twice, unless the call failed or a deduction could not be stored. The light lane makes at most one call
+  every third tick (15 minutes at the default interval), the heavy lane one per tick; without new notes they soon stop, once the calls are answered.
+- An `openai` endpoint needs a context of about 16K tokens for the light lane and 24K for the heavy one: nothing is fitted to a smaller one.
+
+**Measured** on recorded notes, 20 per call: the stock model stored 12 deductions from 40 calls, and none of the 12 was both new and
+supported. `claude-haiku-5-5` on `claude-cli`, 40 calls on other notes, stored 98; of 30 read against their sources, 24 were new and supported, 3 added
+little and 3 were not supported. The scores are another AI model's, which read them mixed with unmarked outputs of an earlier prompt; no person checked them. A call took 27 s at the median and 42 s at most.
+The `anthropic` and `openai` routes were not measured.
+
+**Data egress:** a cloud or subscription writer receives the title, type, date, facts and narrative of up to 20 notes per call, in the heavy lane up to `CLAWMEM_HEAVY_LANE_DED_LIMIT` (40). They travel as data
+inside per-request markers, never as instructions, but they leave the machine. Use a self-hosted `openai` endpoint if that is unacceptable.
 
 ## Reranker server
 

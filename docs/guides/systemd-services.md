@@ -124,6 +124,8 @@ Environment=CLAWMEM_CONSOLIDATION_INTERVAL=600000
 # Heavy maintenance lane — quiet-hours stale-first batch consolidation +
 # deductive synthesis. Off-hours window in LOCAL time (not UTC).
 Environment=CLAWMEM_HEAVY_LANE=true
+# Deductions from a stronger model than the stock one (v0.44.0; sends the notes to it):
+# Environment=CLAWMEM_DEDUCTION_PROVIDER=claude-cli
 Environment=CLAWMEM_HEAVY_LANE_INTERVAL=1800000
 Environment=CLAWMEM_HEAVY_LANE_WINDOW_START=2
 Environment=CLAWMEM_HEAVY_LANE_WINDOW_END=6

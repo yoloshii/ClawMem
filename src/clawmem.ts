@@ -93,6 +93,7 @@ import { monoNow, elapsed, evidenceMs, deadlineAfter, remainingForTimeout, durat
 import { sessionBootstrap } from "./hooks/session-bootstrap.ts";
 import { decisionExtractor, unwrapContradictionArray, admitContradictionEntries } from "./hooks/decision-extractor.ts";
 import { resolveJudge, buildContradictionPrompt, extractJudgeJson, JUDGE_VERDICT_SCHEMA } from "./judge.ts";
+import { readWriterRecord, resolveDeductionWriter, writerWarning } from "./deduction-writer.ts";
 import { evaluateMergeContradiction, isActionableContradiction, resolveContradictionPolicy } from "./merge-guards.ts";
 import { judgeAuditCounts, recentJudgeFailures } from "./judge-audit.ts";
 import { handoffGenerator } from "./hooks/handoff-generator.ts";
@@ -4803,6 +4804,22 @@ async function cmdDoctor(args: string[] = []) {
   } catch (err) {
     console.log(`${c.yellow}!${c.reset} Contradiction judge: could not probe (${(err as Error).message})`);
   }
+
+  // 11. Deduction writer (v0.44.0). No call: its configuration, and what the workers' last calls recorded.
+  const writer = resolveDeductionWriter();
+  if (writer.status === "invalid") {
+    console.log(`${c.red}✗${c.reset} Deduction writer: misconfigured, no deductions are made — ${writer.error}`);
+    issues++;
+  } else {
+    const what = writer.status === "ready" ? `${writer.judge.descriptor.lane}/${writer.judge.descriptor.model}`
+      : writer.status === "off" ? "switched off (CLAWMEM_DEDUCTION_PROVIDER=off)"
+      : "the LLM behind CLAWMEM_LLM_URL (the stock model mostly copies single notes: docs/guides/inference-services.md#deduction-writer)";
+    console.log(`${c.dim}   Deduction writer (as set in this shell; the workers read their own process's setting): ${what}${c.reset}`);
+  }
+  try {
+    const warning = writerWarning(readWriterRecord(getStore().db), epochMs(epochNow()));
+    if (warning) console.log(`${c.yellow}!${c.reset} Deduction writer: ${warning}`);
+  } catch { /* no vault yet */ }
 
   console.log();
   if (issues > 0) {

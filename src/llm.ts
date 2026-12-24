@@ -2218,10 +2218,14 @@ export class LlamaCpp implements LLM {
         return { ok: false, reason: "http", detail: `HTTP ${resp.status}: ${resp.statusText}` };
       }
       const data = await resp.json() as {
-        choices: { message: { content: string }; finish_reason?: string }[];
+        choices: { message: { content: string; refusal?: string | null }; finish_reason?: string }[];
         model?: string;
       };
       const choice = data.choices?.[0];
+      // Endings that are known not to be an answer. An unknown word from another server is read as before.
+      if (choice?.message?.refusal || ["content_filter", "tool_calls", "function_call", "error"].includes(choice?.finish_reason ?? "")) {
+        return { ok: false, reason: "unavailable", detail: `the reply ended with finish_reason ${choice?.finish_reason}${choice?.message?.refusal ? " and a refusal" : ""}` };
+      }
       return {
         ok: true,
         text: choice?.message?.content || "",

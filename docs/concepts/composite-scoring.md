@@ -37,11 +37,11 @@ Exponential decay based on document age and content type half-life. **Age is mea
 
 | Content type | Half-life | Behavior |
 |-------------|-----------|----------|
-| deductive, preference, hub | Infinite | Never decay |
+| preference, hub | Infinite | Never decay |
 | antipattern | Infinite | Never decay |
 | decision | 180 days | Very slow decay — silently-abandoned decisions stop winning ranking (§36.11); still attention-decay-exempt; this ranking decay does not delete or archive (lifecycle policy is separate) |
 | project | 120 days | Slow decay |
-| research | 90 days | Moderate decay |
+| research, deductive | 90 days | Moderate decay (deductive never decayed before v0.44.0) |
 | problem, milestone, note | 60 days | Default |
 | conversation, progress | 45 days | Faster decay |
 | handoff | 30 days | Fast decay — recent matters most |

@@ -1,6 +1,6 @@
 # Upgrading ClawMem
 
-Guide for upgrading between released versions. Current: **v0.43.10**.
+Guide for upgrading between released versions. Current: **v0.44.0**.
 
 ClawMem upgrades are designed to be drop-in: pull the new version, restart any long-lived processes, and the SQLite schema auto-migrates on first open. This guide documents per-version specifics for upgrades that have additional considerations beyond the quick path below.
 
@@ -59,6 +59,20 @@ docker compose up -d reranker                      # /v1/rerank on :8090
 **Already on the sidecar?** It stays correct, and nothing requires a change. The Q8_0 GGUF frees about 3 GB of VRAM, is somewhat slower per document, and ranked like the sidecar in a side-by-side comparison ([measurements](inference-services.md#zerank-2-reranker-the-q8_0-gguf-or-the-bf16-sidecar)). To switch, stop the sidecar (`docker compose stop reranker`; its `unless-stopped` policy keeps it down across reboots), start the GGUF on `:8090`, and run `clawmem rerank-health`.
 
 `CLAWMEM_RERANK_URL` already points at `:8090`, so nothing else changes. **zembed-1** (embedding) and **qwen3-reranker-0.6B** (default reranker) are unaffected. See [`extras/rerankers/zerank-2-seq/`](../../extras/rerankers/zerank-2-seq/) for details. zerank-2 has been Apache-2.0 since 2026-07-24, so commercial use is allowed.
+
+---
+
+## v0.44.0: deductions can come from a stronger model, and they fade
+
+No schema change. Restart `clawmem watch` and `clawmem serve`, and reconnect open agent sessions: the workers and the ranking both changed.
+
+- **New, off by default: `CLAWMEM_DEDUCTION_PROVIDER`.** `claude-cli`, `anthropic` or `openai` lets another model write the deductions; `off` stops new ones. Without
+  it nothing changes: the LLM behind `CLAWMEM_LLM_URL` drafts and checks them as before. A configured writer receives your notes, so read
+  the [guide](inference-services.md#deduction-writer) first.
+- **Deductions now lose rank with age, for everyone.** Their half-life is 90 days; they never decayed before. This covers the stored ones too, in recency and in the
+  confidence that builds on it. Nothing is deleted or archived. Deductions sit in the internal `_clawmem` collection, so this
+  shows in `intent_search` and in composite-ranked searches with `includeInternal`; where results rank by the raw search score, age only breaks ties. A pin still adds its boost, but does not stop the fading.
+- To clear old deductions the stock model copied, there is no command; they fade, or use `memory_forget` on single ones.
 
 ---
 

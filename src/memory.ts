@@ -25,7 +25,8 @@ export const HALF_LIVES: Record<string, number> = {
   // durability only — no deletion/archival; access-freq extension still
   // stretches frequently-resurfaced decisions toward 3×.
   decision: 180,
-  deductive: Infinity,
+  // v0.44.0: finite, like research. A deduction is drawn from notes of one week and can stop being true.
+  deductive: 90,
   hub: Infinity,
   antipattern: Infinity,
 };

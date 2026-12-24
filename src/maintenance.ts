@@ -59,6 +59,8 @@ export interface HeavyMaintenanceConfig {
   workerName?: string;
   /** Clock injection for unit tests — defaults to `() => toDate(epochNow())`. */
   clock?: () => Date;
+  /** The worker's stop signal: it ends a configured deduction writer's call (v0.44.0). */
+  signal?: AbortSignal;
 }
 
 // Vault scoping note: the heavy lane operates on whatever Store it is handed
@@ -67,7 +69,7 @@ export interface HeavyMaintenanceConfig {
 // vault mode is out of scope for v0.8.0 and would require extending this
 // config with an explicit vault list plus a per-vault lease name.
 
-const DEFAULT_CONFIG: Required<Omit<HeavyMaintenanceConfig, "workerName" | "clock">> = {
+const DEFAULT_CONFIG: Required<Omit<HeavyMaintenanceConfig, "workerName" | "clock" | "signal">> = {
   intervalMs: 30 * 60 * 1000,
   windowStartHour: null,
   windowEndHour: null,
@@ -473,10 +475,12 @@ export async function runHeavyMaintenanceTick(
             maxRecent: merged.staleDeductiveLimit,
             guarded: true,
             staleOnly: true,
+            signal: cfg.signal,
           },
         );
         finalizeMaintenanceRun(store, phase3Id, {
-          status: "completed",
+          status: stats.skipped ? "skipped" : "completed",
+          reason: stats.skipped,
           selectedCount: stats.considered,
           processedCount: stats.drafted,
           createdCount: stats.created,
@@ -563,6 +567,7 @@ export function startHeavyMaintenanceWorker(
       `maxUsagesPer10m=${merged.maxContextUsagesPer10m})`,
   );
 
+  const stop = new AbortController();
   heavyTimer = setInterval(async () => {
     if (heavyRunning) {
       console.log("[heavy-lane] Skipping tick (still running)");
@@ -570,7 +575,7 @@ export function startHeavyMaintenanceWorker(
     }
     heavyRunning = true;
     try {
-      await runHeavyMaintenanceTick(store, llm, cfg);
+      await runHeavyMaintenanceTick(store, llm, { ...cfg, signal: AbortSignal.any([stop.signal, ...(cfg.signal ? [cfg.signal] : [])]) });
     } catch (err) {
       console.error("[heavy-lane] Tick failed:", err);
     } finally {
@@ -591,6 +596,7 @@ export function startHeavyMaintenanceWorker(
       heavyTimer = null;
       console.log("[heavy-lane] Worker stop signaled — draining in-flight tick");
     }
+    stop.abort();
     const deadline = deadlineAfter(monoNow(), duration(HEAVY_STOP_DRAIN_TIMEOUT_MS));
     while (heavyRunning && !isExpired(deadline)) {
       await new Promise<void>((resolve) => setTimeout(resolve, 50));

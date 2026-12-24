@@ -42,6 +42,10 @@ import {
   type DeductiveDraft,
   type DocLike,
 } from "./deductive-guardrails.ts";
+import {
+  DEDUCTION_PROMPT, citesNoteNumber, draftDeductions, excerptsShown, noteWriterCall, resolveDeductionWriter, shownNotes, type Draft, type ShownNote,
+} from "./deduction-writer.ts";
+import type { Judge } from "./judge.ts";
 
 // =============================================================================
 // Types
@@ -96,6 +100,8 @@ export interface DeductiveSynthesisStats {
    * deterministic guardrails (empty, invalid_indices, contamination).
    */
   validatorFallbackAccepts: number;
+  /** Why no model was asked, when a setting is the reason (v0.44.0): deductions are switched off, or their writer is misconfigured */
+  skipped?: "deductions_off" | "writer_misconfigured";
 }
 
 function emptyDeductiveStats(considered: number = 0): DeductiveSynthesisStats {
@@ -176,6 +182,8 @@ export interface DeductiveOptions {
   maxRecent?: number;
   guarded?: boolean;
   staleOnly?: boolean;
+  /** Ends a configured writer's call, and keeps a new one from starting (v0.44.0): the worker is stopping. */
+  signal?: AbortSignal;
 }
 
 // =============================================================================
@@ -183,6 +191,7 @@ export interface DeductiveOptions {
 // =============================================================================
 
 let consolidationTimer: Timer | null = null;
+let consolidationStop: AbortController | null = null;
 let isRunning = false;
 let tickCount = 0;
 
@@ -216,10 +225,12 @@ export const DEFAULT_LIGHT_LANE_LEASE_TTL_MS = 10 * 60 * 1000;
  *  - `leaseTtlMs`   override the lease TTL. Tests use short TTLs (e.g.
  *                   100 ms with a past `now`) to exercise expiry reclaim
  *                   without real delay.
+ *  - `signal`       the worker's stop signal (see `DeductiveOptions`).
  */
 export interface ConsolidationTickOptions {
   workerName?: string;
   leaseTtlMs?: number;
+  signal?: AbortSignal;
 }
 
 // =============================================================================
@@ -255,8 +266,9 @@ export function startConsolidationWorker(
   console.log(`[consolidation] Starting worker with ${interval}ms interval`);
 
   // Set up periodic tick
+  const stop = consolidationStop = new AbortController();
   consolidationTimer = setInterval(async () => {
-    await runConsolidationTick(store, llm, opts);
+    await runConsolidationTick(store, llm, { ...opts, signal: AbortSignal.any([stop.signal, ...(opts.signal ? [opts.signal] : [])]) });
   }, interval);
 
   // Use unref() to avoid blocking process exit
@@ -281,6 +293,7 @@ export async function stopConsolidationWorker(): Promise<void> {
     consolidationTimer = null;
     console.log("[consolidation] Worker stop signaled — draining in-flight tick");
   }
+  consolidationStop?.abort();
   const deadline = deadlineAfter(monoNow(), duration(STOP_DRAIN_TIMEOUT_MS));
   while (isRunning && !isExpired(deadline)) {
     await new Promise<void>((resolve) => setTimeout(resolve, 50));
@@ -367,7 +380,7 @@ export async function runConsolidationTick(
           // anti-contamination validator still burns LLM calls, so
           // running two workers in parallel is pure cost.
           if (tickCount % 3 === 0) {
-            await generateDeductiveObservations(store, llm);
+            await generateDeductiveObservations(store, llm, { signal: opts.signal });
           }
 
           // Phase 4: Recall stats recomputation (every tick — lightweight
@@ -1244,6 +1257,29 @@ function updateTrends(store: Store): void {
 // Phase 3: Deductive Observation Synthesis
 // =============================================================================
 
+/** Per store, the batches a configured writer has answered or is answering: the same notes would bring the same answer again. */
+const askedBatches = new WeakMap<Store, Set<string>>();
+
+/**
+ * The writer's drafts for `notes`. `drafts` is null when the call brought no answer, "asked" when these notes were sent
+ * before, by either lane. `forget` lets them be sent again: after a failed call, or when a draft could not be stored.
+ */
+async function askDeductionWriter(store: Store, judge: Judge, notes: readonly ShownNote[], signal?: AbortSignal): Promise<{ drafts: Draft[] | "asked" | null; forget: () => void }> {
+  const { lane, model } = judge.descriptor;
+  const batch = hashContent(`${lane}|${model}|${JSON.stringify(notes)}`);
+  if (!askedBatches.has(store)) askedBatches.set(store, new Set());
+  const asked = askedBatches.get(store)!;
+  const forget = () => { asked.delete(batch); };
+  if (asked.has(batch)) return { drafts: "asked", forget };
+  asked.add(batch);
+  const answer = await draftDeductions(judge, notes, signal);
+  if (!signal?.aborted) noteWriterCall(store.db, `${lane}/${model}`, answer.ok ? null : answer.detail);
+  if (answer.ok) return { drafts: answer.drafts, forget };
+  forget();
+  console.error(`[deductive] ${lane}/${model} gave no answer (${answer.detail}); a later pass asks again`);
+  return { drafts: null, forget };
+}
+
 /**
  * Find pairs/groups of recent high-confidence observations that can be combined
  * into higher-level deductive conclusions. Creates first-class documents with
@@ -1265,9 +1301,34 @@ export async function generateDeductiveObservations(
   llm: LlamaCpp,
   opts: DeductiveOptions = {},
 ): Promise<DeductiveSynthesisStats> {
+  const batch = { forget: () => {} };
+  try {
+    return await deductivePass(store, llm, opts, batch);
+  } catch (error) {
+    batch.forget();   // the notes were sent, and their deductions are not stored
+    throw error;
+  }
+}
+
+/** The pass itself. `batch.forget` lets a configured writer be asked for these notes again. */
+async function deductivePass(
+  store: Store,
+  llm: LlamaCpp,
+  opts: DeductiveOptions,
+  batch: { forget: () => void },
+): Promise<DeductiveSynthesisStats> {
   const maxRecent = opts.maxRecent && opts.maxRecent > 0 ? opts.maxRecent : 20;
   const staleOnly = opts.staleOnly === true;
   const stats = emptyDeductiveStats();
+  const writer = resolveDeductionWriter();
+  if (writer.status === "off") {
+    console.log("[deductive] switched off (CLAWMEM_DEDUCTION_PROVIDER=off)");
+    return { ...stats, skipped: "deductions_off" };
+  }
+  if (writer.status === "invalid") {
+    console.error(`[deductive] no deductions: ${writer.error}`);
+    return { ...stats, skipped: "writer_misconfigured" };
+  }
   // Find recent high-value observations not yet used in deductions
   const DEDUCTIVE_TYPES = ['decision', 'preference', 'milestone', 'problem'];
 
@@ -1279,8 +1340,8 @@ export async function generateDeductiveObservations(
     : ``;
 
   const selectedObs = store.db.prepare(`
-    SELECT d.id, d.title, d.facts, d.narrative, d.observation_type, d.content_type,
-           d.collection, d.path, d.modified_at
+    SELECT d.id, d.hash, d.title, d.facts, d.narrative, d.observation_type, d.content_type,
+           d.collection, d.path, d.modified_at, COALESCE(d.authored_at, d.modified_at) AS written_at
     FROM documents d
     ${joinClause}
     WHERE d.active = 1
@@ -1299,9 +1360,9 @@ export async function generateDeductiveObservations(
     ${orderBy}
     LIMIT ?
   `).all(...DEDUCTIVE_TYPES, maxRecent) as {
-    id: number; title: string; facts: string; narrative: string;
+    id: number; hash: string; title: string; facts: string; narrative: string;
     observation_type: string; content_type: string; collection: string;
-    path: string; modified_at: string;
+    path: string; modified_at: string; written_at: string;
   }[];
 
   if (selectedObs.length < 2) {
@@ -1346,35 +1407,53 @@ Rules:
 Return ONLY the JSON array. /no_think`;
   };
 
-  const fitted = await fitSources(llm, selectedObs, deductivePrompt);
-  // `considered` counts the sources the model was shown: none when fewer than two fit or the deadline went first (codex
-  // T7-9, T7-13).
-  if (!fitted) {
-    console.log(`[deductive] fewer than two of ${selectedObs.length} observations fit the LLM's context (or no backend) — skipping Phase 3 tick`);
-    return stats;
+  let recentObs: typeof selectedObs;
+  let parsed: Draft[];
+  let fixedPrompt: string;
+  let shown: ShownNote[] = [];
+  if (writer.status === "ready") {
+    // Oldest first: which of two notes came later decides what still holds.
+    recentObs = [...selectedObs].sort((a, b) => (a.written_at < b.written_at ? -1 : a.written_at > b.written_at ? 1 : a.id - b.id));
+    shown = shownNotes(recentObs.map(o => ({
+      date: o.written_at.slice(0, 16), type: o.content_type, title: o.title, facts: parseFacts(o.facts), narrative: o.narrative ?? "",
+    })));
+    const { drafts, forget } = await askDeductionWriter(store, writer.judge, shown, opts.signal);
+    if (drafts === "asked") return stats;
+    stats.considered = recentObs.length;
+    if (drafts === null) {
+      stats.nullCalls++;
+      return stats;
+    }
+    parsed = drafts;
+    batch.forget = forget;
+    fixedPrompt = DEDUCTION_PROMPT;
+  } else {
+    const fitted = await fitSources(llm, selectedObs, deductivePrompt);
+    // `considered` counts the sources the model was shown: none when fewer than two fit or the deadline went first (codex
+    // T7-9, T7-13).
+    if (!fitted) {
+      console.log(`[deductive] fewer than two of ${selectedObs.length} observations fit the LLM's context (or no backend) — skipping Phase 3 tick`);
+      return stats;
+    }
+    recentObs = fitted.kept;
+    const result = await generateFitted(fitted, 0.3);
+    if ("failed" in result && result.failed === "deadline") {
+      console.log(`[deductive] fitting the prompt used up the deadline; no call made — skipping Phase 3 tick`);
+      return stats;
+    }
+    stats.considered = recentObs.length;
+    if ("failed" in result || !result.text) {
+      stats.nullCalls++;
+      console.log(`[deductive] draft-generation ${"failed" in result && result.failed === "cut" ? "reply cut before it finished" : "LLM null"} — skipping Phase 3 tick`);
+      return stats;
+    }
+    const reply = extractJsonFromLLM(result.text) as Draft[] | null;
+    if (!Array.isArray(reply)) return stats;
+    parsed = reply;
+    fixedPrompt = deductivePrompt([]);
   }
-  const recentObs = fitted.kept;
-  const result = await generateFitted(fitted, 0.3);
-  if ("failed" in result && result.failed === "deadline") {
-    console.log(`[deductive] fitting the prompt used up the deadline; no call made — skipping Phase 3 tick`);
-    return stats;
-  }
-  stats.considered = recentObs.length;
-  if ("failed" in result || !result.text) {
-    stats.nullCalls++;
-    console.log(`[deductive] draft-generation ${"failed" in result && result.failed === "cut" ? "reply cut before it finished" : "LLM null"} — skipping Phase 3 tick`);
-    return stats;
-  }
-
-  const parsed = extractJsonFromLLM(result.text) as Array<{
-    conclusion: string;
-    premises: string[];
-    source_indices: number[];
-  }> | null;
-
-  if (!Array.isArray(parsed)) return stats;
-
-  const fixedPrompt = deductivePrompt([]);
+  /** A configured writer never points to a note by its number: the reader of the stored text has no numbers. */
+  const unreadable = (s: string) => repeatsPrompt(s, fixedPrompt) || (writer.status === "ready" && citesNoteNumber(s, recentObs.length));
   stats.drafted = parsed.length;
 
   const timestamp = isoNow();
@@ -1390,13 +1469,13 @@ Return ONLY the JSON array. /no_think`;
 
     // Anti-parrot: reject a draft whose conclusion gives back the prompt before the expensive validator runs. Premises
     // that do are filtered (non-fatal — the conclusion carries the deduction).
-    if (repeatsPrompt(deduction.conclusion, fixedPrompt)) {
+    if (unreadable(deduction.conclusion)) {
       stats.rejected++;
       stats.placeholderRejects++;
       continue;
     }
     deduction.premises = (Array.isArray(deduction.premises) ? deduction.premises : [])
-      .filter(p => typeof p === "string" && !repeatsPrompt(p, fixedPrompt));
+      .filter(p => typeof p === "string" && !unreadable(p));
 
     const sourceDocIds = citedIds(deduction.source_indices, recentObs);
 
@@ -1412,6 +1491,7 @@ Return ONLY the JSON array. /no_think`;
     //  2. Entity-aware / lexical-fallback contamination scan
     //  3. LLM validation/refinement with filtered evidence + relation
     //     context — on null/malformed, fall back to deterministic accept
+    //     (skipped for a configured writer: the stock model does not check it)
     const sourceDocs: DocLike[] = sourceDocIds
       .map(id => recentObs.find(o => o.id === id))
       .filter((d): d is typeof recentObs[number] => Boolean(d))
@@ -1424,7 +1504,7 @@ Return ONLY the JSON array. /no_think`;
 
     // A conclusion that one observation already states is no deduction, whether the draft cites that observation or credits
     // others with it. Checked before the validator, which costs a call.
-    if (restatesOneObservation(deduction.conclusion, recentObs)) {
+    if (restatesOneObservation(deduction.conclusion, recentObs) || shown.some(n => excerptsShown(n).some(t => isNearCopy(deduction.conclusion, t)))) {
       stats.rejected++;
       stats.restatementRejects++;
       console.log(`[deductive] rejected as a copy of one observation: "${deduction.conclusion.slice(0, 60)}..."`);
@@ -1439,7 +1519,7 @@ Return ONLY the JSON array. /no_think`;
 
     const validation = await validateDeductiveDraft(
       store,
-      llm,
+      writer.status === "ready" ? null : llm,
       draft,
       sourceDocs,
       recentObs.map(r => ({
@@ -1648,6 +1728,10 @@ Return ONLY the JSON array. /no_think`;
     try {
       // One transaction: a failure on the way leaves no half-made document behind.
       const doc = store.db.transaction(() => {
+        // The model took its time: a source forgotten, archived or rewritten meanwhile carries no new deduction.
+        const asRead = store.db.prepare(`SELECT 1 FROM documents WHERE id = ? AND active = 1 AND hash IS ? AND title IS ? AND facts IS ? AND narrative IS ?
+          AND content_type IS ? AND observation_type IS ? AND COALESCE(authored_at, modified_at) IS ?`);
+        if (!sourceDocIds.every(id => { const o = recentObs.find(o => o.id === id)!; return asRead.get(id, o.hash, o.title, o.facts, o.narrative, o.content_type, o.observation_type, o.written_at); })) return null;
         store.insertContent(hash, dedBody, timestamp);
         store.insertDocument("_clawmem", dedPath, deduction.conclusion.slice(0, 80), hash, timestamp, timestamp);
         const inserted = store.findActiveDocument("_clawmem", dedPath);
@@ -1666,6 +1750,11 @@ Return ONLY the JSON array. /no_think`;
           .run(JSON.stringify(sourceDocIds), inserted.id);
         return inserted;
       })();
+      if (!doc) {
+        batch.forget();
+        console.log(`[deductive] a source was retired or rewritten meanwhile — nothing stored`);
+        continue;
+      }
       // Create supporting edges in memory_relations
       for (const sourceId of sourceDocIds) {
         try {
@@ -1727,6 +1816,7 @@ Return ONLY the JSON array. /no_think`;
       stats.created++;
       console.log(`[deductive] Created: "${deduction.conclusion.slice(0, 60)}..." from ${sourceDocIds.length} sources`);
     } catch (err) {
+      batch.forget();
       console.error(`[deductive] Failed to create deduction:`, err);
     }
   }
