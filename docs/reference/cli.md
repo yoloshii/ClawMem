@@ -295,6 +295,28 @@ by `--limit`, a refused or failed run. Exit 2: usage.
 Order after an upgrade: restart the long-running processes, then `clawmem repair vectors --run`, then
 `clawmem embed` (it embeds the affected documents again — the whole document, not one fragment), then `build_graphs`.
 
+## Repair notes
+
+Since v0.45.0. Replaces what v0.44 and earlier stored when the model gave back the example values of a prompt ([why](../guides/inference-services.md#a-mem-notes-and-links)).
+
+```bash
+clawmem repair notes                          # Dry run: how many notes and links hold an example (nothing written)
+clawmem repair notes --vault <name> --json    # One vault, as one JSON object
+clawmem repair notes --run                    # Replace them
+```
+
+- **Notes** whose context is an example ("Brief summary of the document."), or that have no context and only example labels ("keyword1", "tag1"), get the first prose of their document as the
+  context. A note with a context of its own keeps it and loses the labels when a whole list is examples.
+- **Links** of type `semantic` or `supporting` whose reasoning starts with the example "Brief explanation", and `contradicts` links with nothing else as the reasoning, become
+  `semantic` with the cosine similarity as weight when both documents are active, both have a vector and the similarity is above 0.7; otherwise they are removed. An existing
+  `semantic` link between the two stays as it is.
+
+It calls no model and changes no document text. It works in batches, each its own transaction, so other processes can write in between, and holds the lease that
+`clawmem embed` takes: while either runs, the other refuses. Interrupted, it goes on where it stopped when you run it again. There is no undo: copy the vault first if you may want the old rows. The
+history that `memory_evolution_status` shows stays.
+
+Exit 0: nothing to do, or done. Exit 1: something to do (dry run), or a refused or stopped run. Exit 2: usage.
+
 ## Byte-order marks: doctor checks and refusals (v0.43.7)
 
 ```bash

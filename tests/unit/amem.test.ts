@@ -227,7 +227,7 @@ describe("parseMemoryNoteFromLLM", () => {
     });
   });
 
-  it("salvages lex vec hyde fallback output", () => {
+  it("takes no note from query-expansion output: its text is invented (v0.45.0)", () => {
     const raw = [
       'lex: scheduled reports v2 design',
       'lex: scheduled reports v2 documentation',
@@ -235,14 +235,7 @@ describe("parseMemoryNoteFromLLM", () => {
       'hyde: Here are some code examples for scheduled reports v2.',
     ].join('\n');
     const result = parseMemoryNoteFromLLM(raw);
-    expect(result).toEqual({
-      keywords: [
-        'scheduled reports v2 design',
-        'scheduled reports v2 documentation',
-      ],
-      tags: [],
-      context: 'Here are some code examples for scheduled reports v2.',
-    });
+    expect(result).toBeNull();
   });
 });
 

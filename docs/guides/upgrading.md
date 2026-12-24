@@ -1,6 +1,6 @@
 # Upgrading ClawMem
 
-Guide for upgrading between released versions. Current: **v0.44.1**.
+Guide for upgrading between released versions. Current: **v0.45.0**.
 
 ClawMem upgrades are designed to be drop-in: pull the new version, restart any long-lived processes, and the SQLite schema auto-migrates on first open. This guide documents per-version specifics for upgrades that have additional considerations beyond the quick path below.
 
@@ -59,6 +59,19 @@ docker compose up -d reranker                      # /v1/rerank on :8090
 **Already on the sidecar?** It stays correct, and nothing requires a change. The Q8_0 GGUF frees about 3 GB of VRAM, is somewhat slower per document, and ranked like the sidecar in a side-by-side comparison ([measurements](inference-services.md#zerank-2-reranker-the-q8_0-gguf-or-the-bf16-sidecar)). To switch, stop the sidecar (`docker compose stop reranker`; its `unless-stopped` policy keeps it down across reboots), start the GGUF on `:8090`, and run `clawmem rerank-health`.
 
 `CLAWMEM_RERANK_URL` already points at `:8090`, so nothing else changes. **zembed-1** (embedding) and **qwen3-reranker-0.6B** (default reranker) are unaffected. See [`extras/rerankers/zerank-2-seq/`](../../extras/rerankers/zerank-2-seq/) for details. zerank-2 has been Apache-2.0 since 2026-07-24, so commercial use is allowed.
+
+---
+
+## v0.45.0: A-MEM notes and links without a model, unless you want one
+
+No schema change. Restart `clawmem watch` and `clawmem serve`, and reconnect open agent sessions.
+
+- **By default no LLM writes A-MEM notes and links any more.** The stock 1.7B model stored the prompt's example ("Brief summary of the document.", "keyword1") and typed links by
+  their place in the list. A note is now an extract of its document, a link is a similarity, and no note is rewritten. Indexing makes fewer LLM calls.
+- **You run a stronger model behind `CLAWMEM_LLM_URL`?** Set `CLAWMEM_AMEM_LLM=true` for every process that indexes, or it stops writing notes and links too. See the
+  [guide](inference-services.md#a-mem-notes-and-links).
+- **Replace what older versions stored:** `clawmem repair notes` counts it, `--run` replaces it. It calls no model and changes no document text. There is no undo, so copy
+  the vault first if you may want it back. Search and context injection do not read notes; graph traversal in `intent_search` follows the links.
 
 ---
 

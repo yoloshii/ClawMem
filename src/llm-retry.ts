@@ -30,7 +30,7 @@ export type ParseOutcome<T> = { ok: true; value: T } | { ok: false; error: strin
 export type RetryLlm = {
   generate(
     prompt: string,
-    options: { maxTokens?: number; temperature?: number; signal?: AbortSignal },
+    options: { maxTokens?: number; temperature?: number; signal?: AbortSignal; noStandIn?: true },
   ): Promise<GenerateResult | null>;
 };
 

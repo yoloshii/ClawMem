@@ -17,6 +17,7 @@ import { monoNow, deadlineAfter, duration, isExpired, isoNow, epochNow, epochMs,
 import { budgetLayerOf, type LlamaCpp, type BudgetLlm, type LlmBackendId, type LlmCapacity, type ChatTokenCount } from "./llm.ts";
 import { MAX_LLM_GENERATE_TIMEOUT_MS } from "./limits.ts";
 import { extractJsonFromLLM } from "./amem.ts";
+import { shownContext } from "./amem-note.ts";
 import { isOldPatternEcho, repeatsPrompt } from "./schema-placeholder.ts";
 import { normalizedContent, stripLeadingMarks } from "./text-policy.ts";
 import { flatStatement, isNearCopy, isSameWording, passesMergeSafety, sameStatement } from "./text-similarity.ts";
@@ -737,7 +738,7 @@ async function synthesizeCluster(
   // v0.41.4 (68.6): the prompt holds the sources that fit the context; numbering and index mapping use exactly those.
   const clusterPrompt = (docs: readonly ObservationCluster["docs"][number][], shown?: string) => {
     const docsText = shown ?? docs.map((d, i) =>
-      `${i + 1}. [${d.modified_at}] "${d.title}"\n   Facts: ${d.facts?.slice(0, 300) || 'none'}\n   Context: ${d.context?.slice(0, 200) || 'none'}`
+      `${i + 1}. [${d.modified_at}] "${d.title}"\n   Facts: ${d.facts?.slice(0, 300) || 'none'}\n   Context: ${shownContext(d.context)?.slice(0, 200) || 'none'}`
     ).join('\n\n');
 
     return `Analyze these ${docs.length} session observations and identify recurring patterns or cross-session themes.
@@ -792,7 +793,7 @@ Return ONLY the JSON array. /no_think`;
     if (sourceDocIds.length < 2) continue;
 
     // What one observation says is no pattern, whatever sources the reply cites — unless two of the cited ones say it.
-    const shown = docs.map(d => ({ id: d.id, title: d.title, facts: d.facts, text: d.context }));
+    const shown = docs.map(d => ({ id: d.id, title: d.title, facts: d.facts, text: shownContext(d.context) ?? "" }));
     const saidBy = shown.filter(o => sourceDocIds.includes(o.id) && statementsOf(o).some(t => isSameWording(pattern.observation, t)));
     if (saidBy.length < 2 && shown.some(o => copies(pattern.observation, o))) { restatements++; continue; }
 

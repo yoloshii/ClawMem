@@ -79,6 +79,8 @@ export type GenerateResult = {
   model: string;
   logprobs?: TokenLogProb[];
   done: boolean;
+  /** Why a remote reply ended (`finish_reason`, or `refusal`), when the server says it (v0.45.0). */
+  finish?: string;
 };
 
 /**
@@ -190,6 +192,8 @@ export type GenerateOptions = {
   maxTokens?: number;
   temperature?: number;
   signal?: AbortSignal;
+  /** No answer, rather than the in-process model's, while the server at `CLAWMEM_LLM_URL` is down (v0.45.0). */
+  noStandIn?: true;
 };
 
 /**
@@ -1630,6 +1634,7 @@ export class LlamaCpp implements LLM {
     // Judge-scoped instances never run local inference (v0.29.0) — quiet null,
     // typed diagnostics live at the judge layer.
     if (this.noLocalFallback) return null;
+    if (options.noStandIn && this.remoteLlmUrl) return null;
 
     // Remote is in cooldown or was never configured — try local fallback
     if (this.remoteLlmUrl && this.isRemoteLlmDown()) {
@@ -1719,7 +1724,7 @@ export class LlamaCpp implements LLM {
       this.remoteLlmHttpErrorStreak = 0;
 
       const data = await resp.json() as {
-        choices: { message: { content: string }; finish_reason?: string }[];
+        choices: { message: { content: string; refusal?: unknown }; finish_reason?: string }[];
         model?: string;
         usage?: { prompt_tokens?: number; completion_tokens?: number };
       };
@@ -1737,6 +1742,7 @@ export class LlamaCpp implements LLM {
         text: data.choices[0]?.message?.content || "",
         model: data.model || this.remoteLlmUrl!,
         done: true,
+        ...(data.choices[0]?.message?.refusal ? { finish: "refusal" } : data.choices[0]?.finish_reason ? { finish: data.choices[0].finish_reason } : {}),
       };
     } catch (error) {
       if (this.isAbortError(error)) {

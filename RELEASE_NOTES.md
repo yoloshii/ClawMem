@@ -4,6 +4,38 @@ For upgrade instructions (migration steps, opt-in features, verification command
 
 ---
 
+## v0.45.0 — A-MEM notes and links without a model, unless you want one
+
+For each indexed document A-MEM asked the LLM for a note, for the types of its links, and for rewrites of its neighbours' notes. The stock 1.7B model answered with the example values in the prompts. On a vault in daily use
+87% of the notes held "Brief summary of the document.", and nearly every rewrite had put "keyword1" over what was there. The links looked better and were not: the model typed them by their place in the list, `semantic`, `supporting`, `semantic` …
+and with the list reversed 0 of 120 types stayed with their document. Without examples in the prompts it was 32 of 174, and the notes repeated the title or invented something.
+
+### What changed
+
+- **Default: no model** (`src/amem-note.ts`). A note's context is the first prose of its document, up to 300 characters. A link to one of the eight nearest neighbours is `semantic` with the cosine similarity as weight (above 0.7, the floor of `build_graphs`). No
+  note is rewritten. A new document costs up to ten LLM calls less.
+- **`CLAWMEM_AMEM_LLM=true`** gives the work back to the LLM behind `CLAWMEM_LLM_URL`. If you run a stronger model there, set it: the default changed for you too.
+- **With the LLM on:** the prompts show no value to copy; a reply that repeats its prompt is asked again, and the refused text is not shown to the model; a reply the server reports as cut, failed or refused is not stored; the query-expansion format is no
+  longer read as a note; an answer about a document, a note or evidence that changed meanwhile is dropped (for links: the documents); an outage leaves the stored note alone, and the in-process model does not stand in for the server at `CLAWMEM_LLM_URL`; a
+  link that exists already no longer counts as new.
+- **`clawmem repair notes`** replaces what older versions stored: example notes by extracts, example links by similarities. Dry run by default, no model calls, no undo.
+- Stored example text is no longer shown to any prompt. `clawmem doctor` says who writes the notes, and counts old example text.
+- **Tests:** `tests/unit/amem-note.test.ts`.
+- **Docs:** `README.md`, `docs/guides/inference-services.md` (A-MEM notes and links), `docs/guides/upgrading.md`, `docs/reference/{cli,configuration}.md`, `docs/internals/{graph-traversal,intent-search-pipeline}.md`, `docs/concepts/architecture.md`,
+  `docs/troubleshooting.md`, `AGENTS.md`.
+
+### Upgrading
+
+Restart `clawmem watch` and `clawmem serve`, reconnect open sessions, then look at `clawmem repair notes`. No schema change. See [upgrading](docs/guides/upgrading.md).
+
+### Verification
+
+- Full suite on Bun 1.3.14 and on 1.4.2: 257 files, 5,108 pass, 0 fail, 3 todo on each (each file in its own process, 30 s per test). No new type errors.
+- That run has `CLAWMEM_AMEM_LLM=true`, so that the older tests still drive the LLM path. With the default (on 1.4.2) 5,082 pass and 26 fail, in 8 files; each of the 26 expects a model call or what a model answered.
+- A cross-model adversarial review of the code, tests and docs, six turns to zero remaining findings (21 → 17 → 7 → 2 → 2 → 0). After the first turn a design with an automatic check of the model was dropped for the plain switch.
+- 77 deliberate breakages of the new code: the tests catch 75. The other two change nothing.
+- Known and older: a document that has no vector yet when it is indexed gets no links until it is enriched again.
+
 ## v0.44.1 — a `claude` that exits early no longer ends its host
 
 - **Fixed:** on the `claude-cli` route of the contradiction judge (v0.29.0 and later) and of the deduction writer (v0.44.0), a `claude` that exits before it reads its input, for example

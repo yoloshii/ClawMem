@@ -25,6 +25,8 @@ delete process.env.CLAWMEM_ALLOWED_HOSTS;
 delete process.env.CLAWMEM_ALLOWED_ORIGINS;
 // A deduction writer of the shell would answer (and be paid) in place of a test's fake LLM (v0.44.0).
 for (const name of ["PROVIDER", "MODEL", "URL", "API_KEY"]) delete process.env[`CLAWMEM_DEDUCTION_${name}`];
+// The A-MEM tests drive the LLM path with a fake LLM; the default without a model has tests of its own (v0.45.0).
+process.env.CLAWMEM_AMEM_LLM = "true";
 (globalThis as { __clawmemTestConfigDir?: string }).__clawmemTestConfigDir = configDir;
 
 const keepIsolated = () => {

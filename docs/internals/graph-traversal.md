@@ -18,7 +18,7 @@ Most edges are created automatically during indexing (A-MEM link generation) and
 
 | Source | Edge types | Trigger |
 |--------|-----------|---------|
-| **A-MEM `generateMemoryLinks()`** | semantic, supporting, contradicts | Indexing (new docs only). LLM-assessed confidence + reasoning. Requires embeddings for neighbor discovery. |
+| **A-MEM `generateMemoryLinks()`** | semantic, supporting, contradicts | Indexing (new docs only). `semantic` with the cosine similarity as weight, for the eight nearest neighbours above 0.7; types, confidence and reasoning by the LLM only with [`CLAWMEM_AMEM_LLM=true`](../guides/inference-services.md#a-mem-notes-and-links). With some embedding models most pairs are above that floor: the nearness selects, not the floor. Requires embeddings for neighbor discovery. |
 | **A-MEM `inferCausalLinks()`** | causal | Post-response (`decision-extractor`). Links between `_clawmem/agent/observations/` docs. |
 | **Beads `syncBeadsIssues()`** | causal, supporting, semantic | `beads_sync` MCP tool or watcher. Maps dependency types: `blocks→causal`, `discovered-from→supporting`, `relates-to→semantic`. |
 | **`buildTemporalBackbone()`** | temporal | `build_graphs` MCP tool (manual). Creation-order edges between all active docs. |

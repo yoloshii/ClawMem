@@ -276,6 +276,32 @@ The `anthropic` and `openai` routes were not measured.
 **Data egress:** a cloud or subscription writer receives the title, type, date, facts and narrative of up to 20 notes per call, in the heavy lane up to `CLAWMEM_HEAVY_LANE_DED_LIMIT` (40). They travel as data
 inside per-request markers, never as instructions, but they leave the machine. Use a self-hosted `openai` endpoint if that is unacceptable.
 
+## A-MEM notes and links
+
+When ClawMem indexes a document it stores a note (keywords, tags, a one- or two-sentence context) and links the document to its
+nearest neighbours. Through v0.44 the LLM behind `CLAWMEM_LLM_URL` wrote the notes, typed the links, and rewrote the notes of the neighbours. The stock
+1.7B model is not up to it: it stored the prompt's example as the note, and typed links by their place in the list. A better prompt did not
+change that.
+
+Since v0.45.0 no model does this unless you say so:
+
+| | Default | `CLAWMEM_AMEM_LLM=true` |
+|---|---|---|
+| Note | the first prose of the document, up to 300 characters; no keywords or tags | keywords, tags and a context by the LLM; a reply that repeats the prompt is asked again, one that stays unusable becomes the extract |
+| Links | `semantic`, with the cosine similarity as weight, for the eight nearest neighbours above 0.7 (the floor of `build_graphs`) | `semantic`, `supporting` or `contradicts`, with a reason |
+| Rewriting neighbours' notes | no | yes |
+
+Set it only with a model clearly stronger than the stock one, for every process that indexes: the watcher, `clawmem serve`, the shell you run `clawmem update` in. To see whether a model can
+do it, look at the links it writes: types that alternate through a document's links are typed by place. When the LLM gives no answer, nothing is written. The background worker asks again for documents that have no note yet; a stored note
+stays as it is until the document changes or you run `clawmem reindex --enrich`, which also asks for links again. The in-process model does not stand in for the server at `CLAWMEM_LLM_URL`, which `bin/clawmem` sets to `http://localhost:8089` when you do not.
+
+Links need the document's embedding. A document that is indexed before it is embedded, as with `clawmem update --embed`, gets none then: run `build_graphs` after
+embedding, or `clawmem reindex --enrich`.
+
+Entity extraction, query expansion and the Stop hooks' observer use the LLM as before.
+
+What older versions stored stays until you replace it: [`clawmem repair notes`](../reference/cli.md#repair-notes).
+
 ## Reranker server
 
 Cross-encoder reranking for the `query` (4000-char context, deep) and `intent_search` (200-char context, fast) pipelines on port 8090, via the `/v1/rerank` endpoint. Those contexts are the text each pipeline selects per candidate; a remote reranker receives at most the first 400 characters of it.

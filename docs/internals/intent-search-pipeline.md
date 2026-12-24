@@ -91,7 +91,7 @@ When intent is WHY or ENTITY, the pipeline runs `adaptiveTraversal()`:
 
 | Source | Edge types | How populated |
 |--------|-----------|--------------|
-| A-MEM `generateMemoryLinks()` | semantic, supporting, contradicts | During indexing (new docs) |
+| A-MEM `generateMemoryLinks()` | semantic; supporting and contradicts only with `CLAWMEM_AMEM_LLM=true` (v0.45.0) | During indexing (new docs) |
 | A-MEM `inferCausalLinks()` | causal | Post-response (decision-extractor) |
 | Beads `syncBeadsIssues()` | causal, supporting, semantic | `beads_sync` or watcher |
 | `buildTemporalBackbone()` | temporal | `build_graphs` (manual) |

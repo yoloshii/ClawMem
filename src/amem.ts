@@ -9,18 +9,57 @@ import { stripLeadingMarks } from "./text-policy.ts";
 import type { Database } from "bun:sqlite";
 import { isoNow } from "./clock.ts";
 import type { LlamaCpp } from "./llm.ts";
-import { withRetryAndFeedback } from "./llm-retry.ts";
+import { withRetryAndFeedback, type RetryLlm } from "./llm-retry.ts";
 import type { Store } from "./store.ts";
 import { enrichDocumentEntities } from "./entity.ts";
 import { EVOLUTION_WRITER, notLegacyArtifactSql, notLegacyTaintedNoteSql } from "./compaction-state.ts";
 import { relWeightSql } from "./relation-weight.ts";
 import { usableDistance } from "./vector-guard.ts";
 import { runExact } from "./stored-copy.ts";
+import { extractContext, isExampleReasoning, ownLabels, repeatsItsPrompt, shownContext, storedLabels } from "./amem-note.ts";
+
+/**
+ * Whether the LLM behind `CLAWMEM_LLM_URL` writes notes, types links and rewrites notes (v0.45.0). Off by default: the stock 1.7B
+ * model answered with the example values of the prompts, and typed links by their place in the list. Without it a note is an
+ * extract of its document, a link is a similarity, and no note is rewritten.
+ */
+export function amemUsesLlm(): boolean {
+  return process.env.CLAWMEM_AMEM_LLM === "true";
+}
+
+/** Endings of a reply that is not whole; one without a reported ending counts as whole. */
+const BROKEN_ENDINGS = new Set(["length", "content_filter", "refusal", "error", "tool_calls", "function_call"]);
+
+/**
+ * The LLM with broken replies made empty, so that no JSON repair completes them. `answered`: the last call brought text, usable
+ * or not. No reply or a blank one is an outage; the in-process model does not stand in for a server that is down.
+ */
+function wholeReplies(llm: RetryLlm): RetryLlm & { answered: () => boolean } {
+  let answered = false;
+  return {
+    answered: () => answered,
+    generate: async (prompt, options) => {
+      answered = false;
+      const reply = await llm.generate(prompt, { ...options, noStandIn: true });
+      if (!reply) return null;
+      answered = reply.text.trim() !== "";
+      return reply.finish !== undefined && BROKEN_ENDINGS.has(reply.finish) ? { ...reply, text: "" } : reply;
+    },
+  };
+}
+
+/** A retry's prompt: what was wrong, without the refused reply, which may hold the very text the model should not repeat. */
+const retryWithout = (prompt: string) => (feedback: string): string => {
+  const from = feedback.indexOf("Previous response (first"), to = feedback.lastIndexOf("Return only the expected");
+  return `${prompt}\n\n${from >= 0 && to > from ? feedback.slice(0, from) + feedback.slice(to) : feedback}`;
+};
 
 export interface MemoryNote {
   keywords: string[];
   tags: string[];
   context: string;
+  /** The content the note describes: `storeMemoryNote` writes it only while the document still holds that content. */
+  hash?: string;
 }
 
 const EMPTY_NOTE: MemoryNote = {
@@ -28,18 +67,6 @@ const EMPTY_NOTE: MemoryNote = {
   tags: [],
   context: ""
 };
-
-function uniqueStrings(values: string[]): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const value of values) {
-    const trimmed = value.trim();
-    if (!trimmed || seen.has(trimmed)) continue;
-    seen.add(trimmed);
-    out.push(trimmed);
-  }
-  return out;
-}
 
 type LinkRelationType = 'semantic' | 'supporting' | 'contradicts';
 
@@ -79,18 +106,8 @@ export function parseMemoryNoteFromLLM(raw: string): MemoryNote | null {
     };
   }
 
-  const lines = raw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-  const keywords = uniqueStrings(lines.filter((line) => line.startsWith('lex:')).map((line) => line.slice(4).trim()));
-  const context = lines.find((line) => line.startsWith('hyde:'))?.slice(5).trim() ?? '';
-  if (keywords.length === 0 && !context) {
-    return null;
-  }
-
-  return {
-    keywords,
-    tags: [],
-    context,
-  };
+  // The query-expansion format of the stock model ("lex:", "hyde:") is no note: its text is invented.
+  return null;
 }
 
 export function parseLinkGenerationFromLLM(raw: string): ParsedLinkGeneration[] | null {
@@ -475,9 +492,26 @@ export function extractJsonFromLLM(raw: string): any | null {
   return null;
 }
 
+const notePrompt = (doc: { title: string; collection: string; path: string }, content: string) => `Analyze this document and extract structured memory metadata.
+
+Title: ${doc.title}
+Path: ${doc.collection}/${doc.path}
+
+Content:
+${content}
+
+Return ONLY a JSON object with three keys:
+- "keywords": array of 3 to 7 key concepts or terms of the document
+- "tags": array of 2 to 5 categorical labels
+- "context": string, 1 or 2 sentences that say what the document records
+
+Return ONLY the JSON object. /no_think`;
+const NOTE_PROMPT = notePrompt({ title: "", collection: "", path: "" }, "");
+
 /**
- * Construct a memory note for a document using LLM analysis.
- * Extracts keywords, tags, and context summary.
+ * Construct a memory note for a document: an extract of its text, or with `CLAWMEM_AMEM_LLM=true` keywords, tags and a context
+ * summary by the LLM. Empty when the LLM gave no answer: a later pass asks again. A reply that says nothing about the document
+ * is replaced by the extract.
  *
  * @param store - Store instance
  * @param llm - LLM instance
@@ -492,69 +526,57 @@ export async function constructMemoryNote(
   try {
     // Get document info. The legacy pre-compaction snapshot is never an enrichment input (62.2).
     const doc = store.db.prepare(`
-      SELECT d.collection, d.path, d.title, c.doc as body
+      SELECT d.collection, d.path, d.title, d.hash, c.doc as body
       FROM documents d
       JOIN content c ON c.hash = d.hash
       WHERE d.id = ? AND d.active = 1 AND ${notLegacyArtifactSql("d", "c.doc")}
-    `).get(docId) as { collection: string; path: string; title: string; body: string } | null;
+    `).get(docId) as { collection: string; path: string; title: string; hash: string; body: string } | null;
 
     if (!doc) {
       console.log(`[amem] Document ${docId} not found or inactive`);
       return EMPTY_NOTE;
     }
 
-    // Truncate content to 2000 chars
-    const content = doc.body.slice(0, 2000);
+    const extract = extractContext(doc.body, doc.title, doc.path);
+    if (!amemUsesLlm()) return { keywords: [], tags: [], context: extract, hash: doc.hash };
 
-    // LLM prompt for memory note construction
-    const prompt = `Analyze this document and extract structured memory metadata.
-
-Title: ${doc.title}
-Path: ${doc.collection}/${doc.path}
-
-Content:
-${content}
-
-Extract:
-1. keywords: 3-7 key concepts or terms
-2. tags: 2-5 categorical labels
-3. context: 1-2 sentence summary of what this document is about
-
-Return ONLY valid JSON in this exact format:
-{
-  "keywords": ["keyword1", "keyword2", "keyword3"],
-  "tags": ["tag1", "tag2"],
-  "context": "Brief summary of the document."
-}`;
-
+    const writer = wholeReplies(llm);
+    const prompt = notePrompt(doc, doc.body.slice(0, 2000));
     const parsed = await withRetryAndFeedback({
       initialPrompt: prompt,
-      llm,
+      retryPrompt: retryWithout(prompt),
+      llm: writer,
       maxTokens: 300,
       temperature: 0.3,
       label: `amem.constructMemoryNote(doc ${docId})`,
       parse: (text) => {
-        const note = parseMemoryNoteFromLLM(text);
-        if (!note) {
+        const reply = parseMemoryNoteFromLLM(text);
+        if (!reply) {
           return {
             ok: false,
             error:
               "Response was not the expected JSON object with keywords/tags/context. Return ONLY that JSON object.",
           };
         }
-        return { ok: true, value: note };
+        const context = stripLeadingMarks(reply.context).trim();
+        if (context !== "" && repeatsItsPrompt(context, NOTE_PROMPT)) {
+          return { ok: false, error: "The context repeats the instructions. Say what this document records." };
+        }
+        return { ok: true, value: { keywords: ownLabels(reply.keywords, NOTE_PROMPT), tags: ownLabels(reply.tags, NOTE_PROMPT), context } };
       },
     });
 
     if (!parsed) {
-      console.log(`[amem] Invalid/unparseable JSON for docId ${docId} after retries`);
-      return EMPTY_NOTE;
+      if (!writer.answered()) return EMPTY_NOTE;
+      console.log(`[amem] No usable note for docId ${docId} after retries: its context is an extract`);
+      return { keywords: [], tags: [], context: extract, hash: doc.hash };
     }
 
     return {
       keywords: parsed.keywords,
       tags: parsed.tags,
-      context: parsed.context
+      context: parsed.context || extract,
+      hash: doc.hash,
     };
   } catch (err) {
     console.log(`[amem] Error constructing memory note for docId ${docId}:`, err);
@@ -601,12 +623,13 @@ export function storeMemoryNote(
       SET amem_keywords = ?,
           amem_tags = ?,
           amem_context = ?
-      WHERE id = ?
+      WHERE id = ?${note.hash === undefined ? "" : " AND hash = ? AND active = 1"}
     `).run(
       JSON.stringify(note.keywords),
       JSON.stringify(note.tags),
       stripLeadingMarks(note.context),                                 // 82.3 D7: a normalised field (model output)
-      docId
+      docId,
+      ...(note.hash === undefined ? [] : [note.hash])                  // the document changed meanwhile: its next pass writes the note
     );
     // `.changes` is inflated by the documents_fts triggers and is NOT a row count — but zero
     // is still unambiguous: no row matched, so nothing landed.
@@ -643,9 +666,45 @@ function isSqlSchemaError(error: unknown): boolean {
     message.includes("no such module:");
 }
 
+/** The least cosine similarity of a link that no model typed: the floor of `build_graphs`. */
+export const MIN_LINK_SIMILARITY = 0.7;
+
+type LinkNeighbor = { target_id: number; target_hash: string; target_title: string; target_context: string | null; distance: number };
+
+/** Writes one link while both documents are active and hold the content the link was made from. True when a row was added. */
+function insertLink(db: Database, source: { id: number; hash: string }, target: LinkNeighbor, type: string, weight: number, metadata: string | null): boolean {
+  return db.prepare(`
+    INSERT OR IGNORE INTO memory_relations (source_id, target_id, relation_type, weight, metadata, created_at)
+    SELECT s.id, t.id, ?, ?, ?, ? FROM documents s, documents t
+    WHERE s.id = ? AND s.hash = ? AND s.active = 1 AND t.id = ? AND t.hash = ? AND t.active = 1
+  `).run(type, weight, metadata, isoNow(), source.id, source.hash, target.target_id, target.target_hash).changes > 0;
+}
+
+const linkPrompt = (source: { title: string; context: string | null }, neighbors: { title: string; context: string | null }[]) => `Analyze the relationship between a source document and its semantic neighbors.
+
+Source Document:
+Title: ${source.title}
+Context: ${source.context ?? "No context available"}
+
+Semantically Similar Documents:
+${neighbors.map((n, i) => `${i + 1}. "${n.title}": ${n.context ?? "No context available"}`).join("\n")}
+
+For each neighbor, determine the relationship type:
+- "semantic": General topical similarity, related concepts
+- "supporting": Provides evidence, examples, or elaboration for the source
+- "contradicts": Presents conflicting information or opposing views
+
+Return ONLY a JSON array with one object for each neighbor. Each object has four keys:
+- "target_idx": the neighbor's number
+- "link_type": one of the three types
+- "confidence": a number from 0.0 to 1.0
+- "reasoning": one short sentence that names what the two documents share or where they conflict
+
+Include all ${neighbors.length} neighbors in your response.`;
+
 /**
- * Generate typed memory links for a document based on semantic similarity.
- * Finds k-nearest neighbors and uses LLM to determine relationship types.
+ * Generate memory links for a document based on semantic similarity.
+ * Finds k-nearest neighbors. Each link is a similarity; with `CLAWMEM_AMEM_LLM=true` the LLM types them.
  *
  * @param store - Store instance
  * @param llm - LLM instance
@@ -682,12 +741,7 @@ export async function generateMemoryLinks(
     if (!vecTableExists) return 0;
 
     // Find k-nearest neighbors using vector similarity
-    let neighbors: {
-      target_id: number;
-      target_title: string;
-      target_context: string | null;
-      distance: number;
-    }[] = [];
+    let neighbors: LinkNeighbor[] = [];
     try {
       const sourceVectorExists = !!store.db.prepare(
         `SELECT 1 FROM vectors_vec WHERE hash_seq = ? LIMIT 1`
@@ -697,6 +751,7 @@ export async function generateMemoryLinks(
       neighbors = store.db.prepare(`
         SELECT
           d2.id as target_id,
+          d2.hash as target_hash,
           d2.title as target_title,
           CASE WHEN ${notLegacyTaintedNoteSql("d2")} THEN d2.amem_context END as target_context,
           vec_distance_cosine(v1.embedding, v2.embedding) as distance
@@ -709,12 +764,7 @@ export async function generateMemoryLinks(
           AND vec_distance_cosine(v1.embedding, v2.embedding) IS NOT NULL
         ORDER BY distance
         LIMIT ?
-      `).all(sourceDoc.hash, sourceDoc.id, kNeighbors) as {
-        target_id: number;
-        target_title: string;
-        target_context: string | null;
-        distance: number;
-      }[];
+      `).all(sourceDoc.hash, sourceDoc.id, kNeighbors) as LinkNeighbor[];
       // v0.43.7 (82.2 D4): a NULL distance takes no place (the query excludes it). A row SQL returned whose
       // distance is not usable (an infinity, a value outside [0, 2]) is not a neighbour: skipped and counted.
       const returned = neighbors.length;
@@ -732,48 +782,24 @@ export async function generateMemoryLinks(
       return 0;
     }
 
-    // Build LLM prompt to analyze relationships
-    const neighborsText = neighbors.map((n, idx) =>
-      `${idx + 1}. "${n.target_title}": ${n.target_context || 'No context available'}`
-    ).join('\n');
+    if (!amemUsesLlm()) {
+      let created = 0;
+      for (const neighbor of neighbors) {
+        const similarity = 1 - usableDistance(neighbor.distance)!;
+        if (similarity > MIN_LINK_SIMILARITY && insertLink(store.db, sourceDoc, neighbor, 'semantic', similarity, null)) created++;
+      }
+      return created;
+    }
 
-    const prompt = `Analyze the relationship between a source document and its semantic neighbors.
-
-Source Document:
-Title: ${sourceDoc.title}
-Context: ${sourceDoc.amem_context || 'No context available'}
-
-Semantically Similar Documents:
-${neighborsText}
-
-For each neighbor, determine the relationship type:
-- "semantic": General topical similarity, related concepts
-- "supporting": Provides evidence, examples, or elaboration for the source
-- "contradicts": Presents conflicting information or opposing views
-
-Also assign a confidence score (0.0-1.0) for each relationship.
-
-Return ONLY valid JSON array in this exact format:
-[
-  {
-    "target_idx": 1,
-    "link_type": "semantic",
-    "confidence": 0.85,
-    "reasoning": "Brief explanation"
-  },
-  {
-    "target_idx": 2,
-    "link_type": "supporting",
-    "confidence": 0.92,
-    "reasoning": "Brief explanation"
-  }
-]
-
-Include all ${neighbors.length} neighbors in your response.`;
-
+    const prompt = linkPrompt(
+      { title: sourceDoc.title, context: shownContext(sourceDoc.amem_context) },
+      neighbors.map(n => ({ title: n.target_title, context: shownContext(n.target_context) })),
+    );
+    const ownWords = linkPrompt({ title: "", context: "" }, neighbors.map(() => ({ title: "", context: "" })));
     const parsed = await withRetryAndFeedback({
       initialPrompt: prompt,
-      llm,
+      retryPrompt: retryWithout(prompt),
+      llm: wholeReplies(llm),
       maxTokens: 500,
       temperature: 0.3,
       label: `amem.generateMemoryLinks(doc ${docId})`,
@@ -785,6 +811,9 @@ Include all ${neighbors.length} neighbors in your response.`;
             error:
               "Response was not the expected JSON array of link objects (target_idx, link_type, confidence, reasoning). Return ONLY that JSON array.",
           };
+        }
+        if (linkGen.some(link => isExampleReasoning(link.link_type, link.reasoning) || repeatsItsPrompt(stripLeadingMarks(link.reasoning).trim(), ownWords))) {
+          return { ok: false, error: "A reasoning repeats the instructions. Name what the two documents share or where they conflict." };
         }
         return { ok: true, value: linkGen };
       },
@@ -798,7 +827,6 @@ Include all ${neighbors.length} neighbors in your response.`;
 
     // Insert links into memory_relations
     let linksCreated = 0;
-    const now = isoNow();
     const linkedTargetIndexes = new Set<number>();
 
     for (const link of parsed) {
@@ -813,19 +841,8 @@ Include all ${neighbors.length} neighbors in your response.`;
       }
       linkedTargetIndexes.add(link.target_idx);
 
-      // Insert link with INSERT OR IGNORE for idempotency
-      store.db.prepare(`
-        INSERT OR IGNORE INTO memory_relations (source_id, target_id, relation_type, weight, metadata, created_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `).run(
-        sourceDoc.id,
-        neighbor.target_id,
-        link.link_type,
-        link.confidence,
-        JSON.stringify({ reasoning: link.reasoning }),
-        now
-      );
-      linksCreated++;
+      const metadata = JSON.stringify({ reasoning: stripLeadingMarks(link.reasoning) });
+      if (insertLink(store.db, sourceDoc, neighbor, link.link_type, link.confidence, metadata)) linksCreated++;
     }
 
     console.log(`[amem] Created ${linksCreated} links for docId ${docId}`);
@@ -838,6 +855,32 @@ Include all ${neighbors.length} neighbors in your response.`;
     return 0;
   }
 }
+
+const evolutionPrompt = (memory: { title: string; keywords: string[]; tags: string[]; context: string }, evidence: string) => `Analyze if a memory note should evolve based on new evidence from linked documents.
+
+Current Memory:
+Title: ${memory.title}
+Keywords: ${JSON.stringify(memory.keywords)}
+Tags: ${JSON.stringify(memory.tags)}
+Context: ${memory.context}
+
+Linked Evidence:
+${evidence}
+
+Determine if the memory should evolve based on:
+1. New contradictory information that changes understanding
+2. Supporting evidence that strengthens or refines the context
+3. New concepts that should be incorporated
+
+Return ONLY a JSON object with five keys:
+- "should_evolve": true or false
+- "new_keywords": the updated keyword list, 3 to 7 items, empty when nothing changes
+- "new_tags": the updated tags, 2 to 5 items, empty when nothing changes
+- "new_context": string, 1 or 2 sentences that say what the memory records now, empty when nothing changes
+- "reasoning": string, one sentence that says why
+
+Return ONLY the JSON object. /no_think`;
+const EVOLUTION_PROMPT = evolutionPrompt({ title: "", keywords: [], tags: [], context: "" }, "");
 
 export interface MemoryEvolution {
   should_evolve: boolean;
@@ -865,30 +908,35 @@ export async function evolveMemories(
 ): Promise<boolean> {
   // A note is never evidence for itself (62.2: a self-triggered entry is also the shape a reset marker takes).
   if (memoryId === triggeredBy) return false;
+  if (!amemUsesLlm()) return false;
   try {
     // Get current memory state. Neither the memory nor any evidence below is the legacy
     // pre-compaction snapshot, or a note it shaped that no reset has rebuilt yet (62.2).
-    const memory = store.db.prepare(`
-      SELECT id, title, amem_keywords, amem_tags, amem_context
+    const readMemory = store.db.prepare(`
+      SELECT id, hash, title, amem_keywords, amem_tags, amem_context
       FROM documents
       WHERE id = ? AND active = 1 AND ${notLegacyArtifactSql("documents")} AND ${notLegacyTaintedNoteSql("documents")}
-    `).get(memoryId) as {
+    `);
+    const memory = readMemory.get(memoryId) as {
       id: number;
+      hash: string;
       title: string;
       amem_keywords: string | null;
       amem_tags: string | null;
       amem_context: string | null;
     } | null;
 
-    if (!memory || !memory.amem_context) {
+    const currentContext = shownContext(memory?.amem_context);
+    if (!memory || !currentContext) {
       console.log(`[amem] Memory ${memoryId} not found or has no context`);
       return false;
     }
 
     // Get linked neighbors for context
-    const neighbors = store.db.prepare(`
+    const evidenceRows = store.db.prepare(`
       SELECT
         d.id,
+        d.hash,
         d.title,
         d.amem_context,
         mr.relation_type,
@@ -901,71 +949,32 @@ export async function evolveMemories(
         AND ${notLegacyArtifactSql("d")}
         AND ${notLegacyTaintedNoteSql("d")}
       ORDER BY ${relWeightSql("mr")} DESC
-      LIMIT 5
-    `).all(memoryId) as Array<{
+    `);
+    const readEvidence = () => (evidenceRows.all(memoryId) as Array<{
       id: number;
       title: string;
       amem_context: string;
       relation_type: string;
       weight: number;
-    }>;
+    }>).filter(n => shownContext(n.amem_context) !== null).slice(0, 5);
+    const neighbors = readEvidence();
 
     if (neighbors.length === 0) {
       console.log(`[amem] No linked neighbors for memory ${memoryId}`);
       return false;
     }
 
-    // Build LLM prompt for evolution analysis
-    const currentKeywords = memory.amem_keywords ? JSON.parse(memory.amem_keywords) : [];
-    const currentTags = memory.amem_tags ? JSON.parse(memory.amem_tags) : [];
-
-    const neighborsText = neighbors.map((n, idx) =>
+    const evidence = neighbors.map((n, idx) =>
       `${idx + 1}. [${n.relation_type}, conf=${n.weight.toFixed(2)}] "${n.title}": ${n.amem_context}`
     ).join('\n');
 
-    const prompt = `Analyze if a memory note should evolve based on new evidence from linked documents.
-
-Current Memory:
-Title: ${memory.title}
-Keywords: ${JSON.stringify(currentKeywords)}
-Tags: ${JSON.stringify(currentTags)}
-Context: ${memory.amem_context}
-
-Linked Evidence:
-${neighborsText}
-
-Determine if the memory should evolve based on:
-1. New contradictory information that changes understanding
-2. Supporting evidence that strengthens or refines the context
-3. New concepts that should be incorporated
-
-If evolution is warranted, provide:
-- new_keywords: Updated keyword list (maintain 3-7 items)
-- new_tags: Updated tags (maintain 2-5 items)
-- new_context: Refined context incorporating new evidence
-- reasoning: Why this evolution is necessary
-
-Return ONLY valid JSON in this exact format:
-{
-  "should_evolve": true,
-  "new_keywords": ["keyword1", "keyword2", "keyword3"],
-  "new_tags": ["tag1", "tag2"],
-  "new_context": "Updated context summary.",
-  "reasoning": "Explanation of why evolution occurred."
-}
-
-If no evolution is needed:
-{
-  "should_evolve": false,
-  "new_keywords": [],
-  "new_tags": [],
-  "new_context": "",
-  "reasoning": "No significant new information."
-}`;
-
+    const prompt = evolutionPrompt(
+      { title: memory.title, keywords: storedLabels(memory.amem_keywords), tags: storedLabels(memory.amem_tags), context: currentContext }, evidence,
+    );
     const evolution = await withRetryAndFeedback<MemoryEvolution>({
       initialPrompt: prompt,
-      llm,
+      retryPrompt: retryWithout(prompt),
+      llm: wholeReplies(llm),
       maxTokens: 400,
       temperature: 0.4,
       label: `amem.evolveMemories(memory ${memoryId})`,
@@ -992,7 +1001,19 @@ If no evolution is needed:
               'When "should_evolve" is true, the object must include "new_keywords" (array), "new_tags" (array), "new_context" (string), and "reasoning" (string). Return ONLY the corrected JSON object.',
           };
         }
-        return { ok: true, value };
+        if (!value.should_evolve) return { ok: true, value };
+        const new_context = stripLeadingMarks(value.new_context).trim();
+        if (new_context === "" || repeatsItsPrompt(new_context, EVOLUTION_PROMPT)) {
+          return { ok: false, error: 'The "new_context" says nothing about the memory. Say what it records now.' };
+        }
+        const reasoning = stripLeadingMarks(value.reasoning).trim();
+        if (repeatsItsPrompt(reasoning, EVOLUTION_PROMPT)) {
+          return { ok: false, error: 'The "reasoning" repeats the instructions. Say why the memory changes.' };
+        }
+        return {
+          ok: true,
+          value: { ...value, new_context, reasoning, new_keywords: ownLabels(value.new_keywords, EVOLUTION_PROMPT), new_tags: ownLabels(value.new_tags, EVOLUTION_PROMPT) },
+        };
       },
     });
 
@@ -1045,8 +1066,14 @@ If no evolution is needed:
     // 82.3 D7: the context and the reasoning are normalised fields (model output): no leading byte-order mark.
     const newContext = stripLeadingMarks(evolution.new_context);
     try {
-      store.db.exec("BEGIN TRANSACTION");
+      store.db.exec("BEGIN IMMEDIATE");
 
+      if (JSON.stringify([readMemory.get(memoryId), readEvidence()]) !== JSON.stringify([memory, neighbors])) {
+        // The document, its note or the evidence changed while the model answered: the answer is about something that is gone.
+        store.db.exec("ROLLBACK");
+        console.log(`[amem] Memory ${memoryId} changed meanwhile; its evolution is dropped`);
+        return false;
+      }
       updateStmt.run(
         JSON.stringify(evolution.new_keywords),
         JSON.stringify(evolution.new_tags),

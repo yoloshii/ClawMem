@@ -64,6 +64,7 @@ The context-surfacing hook's **host** `timeout` is **not** an env var — it liv
 | Variable | Default | Effect |
 |---|---|---|
 | `CLAWMEM_ENABLE_AMEM` | enabled | A-MEM note construction + link generation during indexing. |
+| `CLAWMEM_AMEM_LLM` | off | `true`: the LLM behind `CLAWMEM_LLM_URL` writes A-MEM notes, types links and rewrites notes, as it always did before v0.45.0. Off: a note is an extract of its document and a link is a similarity. Only the literal `true` enables. Turn it on only with a model clearly stronger than the stock 1.7B one: [inference services](../guides/inference-services.md#a-mem-notes-and-links). |
 | `CLAWMEM_ENABLE_CONSOLIDATION` | disabled | Background worker backfills unenriched docs + runs Phase 2/3 consolidation + deductive synthesis. Each tick wrapped in a DB-backed `worker_leases` row (`light-consolidation`) so multiple hosts can't race Phase 2 writes. Hosted by `clawmem watch` (canonical) or `clawmem mcp` (per-session fallback). |
 | `CLAWMEM_CONSOLIDATION_INTERVAL` | `300000` | Light-worker interval in ms (min 15000). |
 

@@ -166,7 +166,7 @@ clawmem reindex --enrich  # Full enrichment: entity extraction (backfill) + link
 clawmem embed             # Re-embed if upgrading embedding models (not needed for most updates)
 ```
 
-`--enrich` runs the complete A-MEM pipeline (entity extraction, link generation, memory evolution) on all documents, not just new ones; entity extraction inside it skips a document unchanged since its last extraction ([enrichment lifecycle](docs/internals/entity-resolution.md#enrichment-lifecycle)). Without it, reindex only refreshes metadata for existing docs.
+`--enrich` runs the complete A-MEM pipeline (entity extraction, link generation, with `CLAWMEM_AMEM_LLM=true` also memory evolution) on all documents, not just new ones; entity extraction inside it skips a document unchanged since its last extraction ([enrichment lifecycle](docs/internals/entity-resolution.md#enrichment-lifecycle)). Without it, reindex only refreshes metadata for existing docs.
 
 Routine patch updates (e.g. 0.2.0 → 0.2.1) do not require reindexing.
 
@@ -722,12 +722,9 @@ Content types are inferred from frontmatter or file path patterns. Half-lives ex
 
 ### A-MEM (Adaptive Memory Evolution)
 
-Documents are automatically enriched with structured metadata when indexed:
-- **Keywords** (3-7 specific terms)
-- **Tags** (3-5 broad categories)
-- **Context** (1-2 sentence description)
+Each indexed document gets a note, and links to its nearest neighbours when its embedding exists. By default no model is involved: the note's **context** is the first prose of the document, and a link is a similarity.
 
-When new documents create links, neighboring documents' metadata evolves — keywords merge, context updates, and the evolution history is tracked with version numbers and reasoning.
+With `CLAWMEM_AMEM_LLM=true` and a model clearly stronger than the stock 1.7B one, the LLM writes the note — **keywords** (3-7 terms), **tags** (2-5 labels), **context** (1-2 sentences) — types the links, and rewrites the notes of linked documents when new evidence arrives, with a history of versions and reasons. See [A-MEM notes and links](docs/guides/inference-services.md#a-mem-notes-and-links).
 
 ### Causal Inference
 
@@ -739,7 +736,7 @@ Projects using [Beads](https://github.com/steveyegge/beads) (v0.58.0+, Dolt back
 
 - **Auto-sync**: Watcher detects `.beads/` directory changes → `syncBeadsIssues()` queries `bd` CLI for live Dolt data → creates markdown docs in `beads` collection
 - **Dependency bridging**: All Beads dependency types map to `memory_relations` edges — `blocks`/`conditional-blocks`/`waits-for`/`caused-by`→causal, `discovered-from`/`supersedes`/`duplicates`→supporting, `relates-to`/`related`/`parent-child`→semantic. Tagged `{origin: "beads"}` for traceability.
-- **A-MEM enrichment**: New beads docs get full `postIndexEnrich()` — memory note construction, semantic/entity link generation, memory evolution
+- **A-MEM enrichment**: New beads docs get full `postIndexEnrich()` — memory note construction, semantic/entity link generation, and memory evolution with `CLAWMEM_AMEM_LLM=true`
 - **Graph traversal**: `intent_search` and `find_causal_links` traverse beads dependency edges alongside observation-inferred causal chains
 - **Requirement**: `bd` binary on PATH or at `~/go/bin/bd`
 
@@ -797,6 +794,7 @@ A surfaced note gets `access_count + 1` when a turn it was injected into names i
 | Variable | Default | Effect |
 |---|---|---|
 | `CLAWMEM_ENABLE_AMEM` | enabled | A-MEM note construction + link generation during indexing |
+| `CLAWMEM_AMEM_LLM` | off | `true`: the LLM writes notes, types links and rewrites notes; needs a stronger model than the stock one |
 | `CLAWMEM_ENABLE_CONSOLIDATION` | disabled | Background worker for backlog A-MEM enrichment |
 | `CLAWMEM_CONSOLIDATION_INTERVAL` | 300000 | Worker interval in ms (min 15000) |
 | `CLAWMEM_EMBED_URL` | `http://localhost:8088` | Embedding server URL. Uses llama-server (GPU or CPU) or cloud API. Falls back to in-process `node-llama-cpp` if unset. |

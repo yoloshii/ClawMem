@@ -94,6 +94,7 @@ import { sessionBootstrap } from "./hooks/session-bootstrap.ts";
 import { decisionExtractor, unwrapContradictionArray, admitContradictionEntries } from "./hooks/decision-extractor.ts";
 import { resolveJudge, buildContradictionPrompt, extractJudgeJson, JUDGE_VERDICT_SCHEMA } from "./judge.ts";
 import { readWriterRecord, resolveDeductionWriter, writerWarning } from "./deduction-writer.ts";
+import { amemUsesLlm } from "./amem.ts";
 import { evaluateMergeContradiction, isActionableContradiction, resolveContradictionPolicy } from "./merge-guards.ts";
 import { judgeAuditCounts, recentJudgeFailures } from "./judge-audit.ts";
 import { handoffGenerator } from "./hooks/handoff-generator.ts";
@@ -4643,8 +4644,8 @@ async function cmdDoctor(args: string[] = []) {
     // exactly the false comfort this section exists to remove.
     const noLocal = process.env.CLAWMEM_NO_LOCAL_MODELS === "true";
     const consequence = noLocal
-      ? "Fallback is disabled by policy (CLAWMEM_NO_LOCAL_MODELS=true), so enrichment and query expansion will produce nothing until this is fixed"
-      : "Enrichment and query expansion will run on the in-process fallback path";
+      ? "Fallback is disabled by policy (CLAWMEM_NO_LOCAL_MODELS=true), so entity extraction, query expansion and whatever else uses the LLM will produce nothing until this is fixed (A-MEM notes and links need it only with CLAWMEM_AMEM_LLM=true)"
+      : "Entity extraction and query expansion will run on the in-process fallback path; A-MEM notes and links by the LLM (CLAWMEM_AMEM_LLM=true) wait for the endpoint";
     if (!llmUrl) {
       console.log(
         noLocal
@@ -4673,7 +4674,7 @@ async function cmdDoctor(args: string[] = []) {
         console.log(`${c.red}✗${c.reset} LLM endpoint: ${ep} answered 200 but the body is not a chat-completions response (${probe.detail}) — wrong service on the port?`);
         issues++;
       } else {
-        console.log(`${c.red}✗${c.reset} LLM endpoint: could not reach ${ep} (${probe.detail}). ${noLocal ? "Fallback is disabled by policy (CLAWMEM_NO_LOCAL_MODELS=true), so generation will produce nothing until the endpoint is reachable" : "Transport cooldown + in-process fallback will be used at runtime"}`);
+        console.log(`${c.red}✗${c.reset} LLM endpoint: could not reach ${ep} (${probe.detail}). ${consequence}.`);
         issues++;
       }
     }
@@ -4819,6 +4820,16 @@ async function cmdDoctor(args: string[] = []) {
   try {
     const warning = writerWarning(readWriterRecord(getStore().db), epochMs(epochNow()));
     if (warning) console.log(`${c.yellow}!${c.reset} Deduction writer: ${warning}`);
+  } catch { /* no vault yet */ }
+
+  // 12. A-MEM notes and links (v0.45.0). No call: who writes them, and whether the vault holds an old prompt's example text.
+  console.log(`${c.dim}   A-MEM notes and links (as set in this shell): ${amemUsesLlm() ? "written by the LLM behind CLAWMEM_LLM_URL (CLAWMEM_AMEM_LLM=true)" : "extracts and similarities, no model"}${c.reset}`);
+  try {
+    const { countExampleNotes } = await import("./note-repair.ts");
+    const old = countExampleNotes(getStore().db);
+    if (old.notes + old.links > 0) {
+      console.log(`${c.yellow}!${c.reset} A-MEM: ${old.notes} note(s) and ${old.links} link(s) hold the example text of a prompt of v0.44 or earlier — 'clawmem repair notes' shows and replaces them`);
+    }
   } catch { /* no vault yet */ }
 
   console.log();
@@ -6190,6 +6201,7 @@ async function cmdRepair(args: string[]) {
   const rest = args.slice(1);
   if (sub === "entities") return cmdRepairEntities(rest);
   if (sub === "vectors") return cmdRepairVectors(rest);
+  if (sub === "notes") return cmdRepairNotes(rest);
   if (sub === "counters") {
     const { values } = parseArgs({
       args: rest,
@@ -6297,7 +6309,7 @@ async function cmdRepair(args: string[]) {
     console.log(`quarantined ranges ${h.stopRetries.count} (unavailable ${h.unavailableRanges}) · feedback pending ${h.feedbackPending.count} (keyless ${h.keylessPending}), provisional ${h.feedbackProvisional.count} · judge deferred ${h.judgeDeferred.count}, to repeat ${h.judgeRetries.count} · handoff renders ${h.handoffRenders.count} · causal runnable ${h.causalRunnable}, waiting on mode off ${h.causalWaitingOff}`);
     return;
   }
-  die("Usage: clawmem repair counters [--apply] [--restore <op>] [--remove-fence] [--force]\n       clawmem repair stop-queue [--retry-now <id[,id…]|held> [--limit N]] [--run] [--dismiss <id>] [--dismiss-causal]\n       clawmem repair entities [--vault <name>] [--apply [--expect <digest>]] [--restore <op>] [--json]");
+  die("Usage: clawmem repair counters [--apply] [--restore <op>] [--remove-fence] [--force]\n       clawmem repair stop-queue [--retry-now <id[,id…]|held> [--limit N]] [--run] [--dismiss <id>] [--dismiss-causal]\n       clawmem repair entities [--vault <name>] [--apply [--expect <digest>]] [--restore <op>] [--json]\n       clawmem repair notes [--vault <name>] [--run] [--json]");
 }
 
 /** The vaults a `repair` command can name: the default index first, then each configured vault on another file. */
@@ -6411,6 +6423,70 @@ async function cmdRepairVectors(args: string[]) {
   if (values.json) console.log(JSON.stringify({ vault: v.name, ...report }));
   else printVectorRepair(v.name, report, limit);
   process.exitCode = report.exit;
+}
+
+// v0.45.0: `clawmem repair notes` — notes and links that hold the example of an old prompt. Dry run by default. Exits: 0 nothing
+// to do / done; 1 something to do (dry run), or a refused or stopped run; 2 usage.
+async function cmdRepairNotes(args: string[]) {
+  const usage = (msg: string): never => {
+    console.error(`${c.red}Error:${c.reset} ${msg}\nUsage: clawmem repair notes [--vault <name>] [--run] [--json]`);
+    process.exit(2);
+  };
+  let values: { vault?: string; run?: boolean; json?: boolean };
+  try {
+    ({ values } = parseArgs({ args, options: { vault: { type: "string" }, run: { type: "boolean" }, json: { type: "boolean" } }, allowPositionals: false }));
+  } catch (err) {
+    return usage((err as Error).message);
+  }
+  if (values.vault !== undefined) refuseLeadingMark(values.vault, "vault");
+  const vaults = await repairVaultList();
+  const v = values.vault === undefined ? vaults[0]! : vaults.find(x => x.name === values.vault || x.aliases.includes(values.vault!));
+  if (!v) return usage(`Unknown vault: "${values.vault}" (known: ${vaults.flatMap(x => [x.name, ...x.aliases]).join(", ")})`);
+  if (!existsSync(v.path)) die(`vault ${v.name}: no database at ${v.path}`);
+  const { repairNotes } = await import("./note-repair.ts");
+  const store = createStore(v.path, values.run ? {} : { readonly: true });
+  let report: Awaited<ReturnType<typeof repairNotes>>;
+  try {
+    if (!values.run) report = await repairNotes(store.db, { run: false });
+    else {
+      // The lease `clawmem embed` holds: while an embed replaces the vectors, a link would seem to have none and be removed.
+      const LEASE_NAME = "embedding";
+      const LEASE_TTL_MS = 60_000;
+      const lease = acquireWorkerLease(store, LEASE_NAME, LEASE_TTL_MS);
+      if (!lease.acquired || !lease.token) {
+        const msg = "an embed or another repair holds the embedding lease; nothing was changed. Run it again when that has ended.";
+        if (values.json) console.log(JSON.stringify({ vault: v.name, refused: msg }));
+        else console.log(`${c.yellow}${v.name}: ${msg}${c.reset}`);
+        process.exitCode = 1;
+        return;
+      }
+      const token = lease.token;
+      try {
+        report = await repairNotes(store.db, {
+          run: true,
+          leaseGuard: { workerName: LEASE_NAME, token },
+          between: async () => {
+            await sleep(duration(20));
+            return renewWorkerLease(store, LEASE_NAME, token, LEASE_TTL_MS);
+          },
+        });
+      } finally {
+        releaseWorkerLease(store, LEASE_NAME, token);
+      }
+    }
+  } finally {
+    store.close();
+  }
+  if (values.json) console.log(JSON.stringify({ vault: v.name, ...report }));
+  else {
+    console.log(`${c.bold}repair notes${c.reset} — vault ${v.name}${report.run ? "" : " (dry run)"}`);
+    console.log(`  ${report.notes.example} note(s) hold the example of an old prompt${report.run ? ` — ${report.notes.rewritten} now hold an extract of their document, ${report.notes.labelsCleared} kept their context and lost the example labels` : ""}`);
+    console.log(`  ${report.links.example} link(s) were typed by their place in a list${report.run ? ` — ${report.links.similarity} are similarities now, ${report.links.removed} removed` : ""}`);
+    if (report.stopped) console.log(`${c.yellow}Stopped: another process took the embedding lease. What is done stays; run the command again for the rest.${c.reset}`);
+    else if (report.notes.example + report.links.example === 0) console.log("Nothing to do.");
+    else if (!report.run) console.log("Dry run: nothing was changed. The same command with --run makes these changes; there is no undo, so copy the vault first if you may want it back.");
+  }
+  process.exitCode = report.stopped || (!report.run && report.notes.example + report.links.example > 0) ? 1 : 0;
 }
 
 function printVectorRepair(vault: string, report: { run: boolean; exit: number; vectors: any; relations: any }, limit: number | undefined): void {
@@ -6662,6 +6738,9 @@ ${c.bold}Lifecycle:${c.reset}
 ${c.bold}Repair:${c.reset}
   clawmem repair entities [--vault <name>] [--apply [--expect <digest>]] [--restore <op>] [--json]
                                        Fix entity links written before v0.43.2's resolver fix (dry run without --apply)
+
+  clawmem repair notes [--vault <name>] [--run] [--json]
+                                       Replace notes and links that hold an old prompt's example text; no model calls (dry run without --run)
 
   clawmem repair vectors [--vault <name>] [--run] [--limit N] [--json]
                                        Remove stored vectors that are not usable; their documents are embedded again (dry run without --run)
