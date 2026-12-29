@@ -21,10 +21,11 @@
  *   time policy can be honored through them. Its only home is direct `intent_search`.
  */
 
+import { markRefusedQuery } from "./vector-fault-provenance.ts";
 import type { Store, SearchResult, VecSearchDetailedResult } from "./store.ts";
 import { notLegacyArtifactSql } from "./compaction-state.ts";
 import { DEFAULT_EMBED_MODEL, rethrowIfFatalVectorError } from "./store.ts";
-import { isRefusedEmbedResponse } from "./vector-guard.ts";
+import { isRefusedEmbedResponse, storableVector } from "./vector-guard.ts";
 import type { LLM } from "./llm.ts";
 import { classifyIntent, extractTemporalConstraint, type IntentType, type IntentResult } from "./intent.ts";
 import { reciprocalRankFusion, toRanked, attachRrfScores, type RankedResult } from "./search-utils.ts";
@@ -111,10 +112,11 @@ export interface CausalDegradedLeg {
  * The entries of one vector-anchor lookup: the older reason stays as it is; stored vectors
  * the scan skipped are an entry of their own, with the count.
  */
-function anchorEntries(leg: string, det: Pick<VecSearchDetailedResult, "degraded" | "degradedReason" | "vectorFaults">): CausalDegradedLeg[] {
+function anchorEntries(leg: string, det: Pick<VecSearchDetailedResult, "degraded" | "degradedReason" | "vectorFaults" | "healthFaults">): CausalDegradedLeg[] {
   const entries: CausalDegradedLeg[] = [];
   if (det.degraded && det.degradedReason && det.degradedReason !== "vector-fault") entries.push({ leg, reason: det.degradedReason });
   if (det.vectorFaults > 0) entries.push({ leg, reason: "vector-fault", vectorFaults: det.vectorFaults });
+  else if ((det.healthFaults ?? 0) > 0) entries.push({ leg, reason: "vector-fault" });   // the recorded verdict
   return entries;
 }
 
@@ -367,7 +369,7 @@ export async function runCausalRetrieval(
   } catch (e) {
     // v0.43.7 (82.2 D4): a refused QUERY vector is handled before the fatal rethrow — the anchors come from the
     // lexical side only, and the trace records it. Dimension and model errors keep rethrowing.
-    if (isRefusedEmbedResponse(e)) degraded.push({ leg: "causal:vector", reason: "vector-fault" });
+    if (isRefusedEmbedResponse(e)) degraded.push(markRefusedQuery<CausalDegradedLeg>({ leg: "causal:vector", reason: "vector-fault" }));
     else rethrowIfFatalVectorError(e); /* else: no vectors */
   }
   anchorLists.push(extVec.map(toRanked));
@@ -383,10 +385,11 @@ export async function runCausalRetrieval(
     try {
       const det = await store.searchVecDetailed(query, DEFAULT_EMBED_MODEL, budgets.obsAnchorK, { collections: ["_clawmem"], dateRange, observationsOnly: true });
       obsVec = det.results;
-      // Before v0.43.7 this lookup recorded nothing; only what is new is recorded: skipped stored vectors.
-      if (det.vectorFaults > 0) degraded.push({ leg: "causal:observation-vector", reason: "vector-fault", vectorFaults: det.vectorFaults });
+      // The observation lane reports degradation the way the external lane does (v0.43.7 recorded only
+      // skipped stored vectors here; the filtered core's own reasons now join them).
+      degraded.push(...anchorEntries("causal:observation-vector", det));
     } catch (e) {
-      if (isRefusedEmbedResponse(e)) degraded.push({ leg: "causal:observation-vector", reason: "vector-fault" });
+      if (isRefusedEmbedResponse(e)) degraded.push(markRefusedQuery<CausalDegradedLeg>({ leg: "causal:observation-vector", reason: "vector-fault" }));
       else rethrowIfFatalVectorError(e); /* else: no vectors */
     }
     if (obsFts.length > 0) { anchorLists.push(obsFts.map(toRanked)); listWeights.push(wB); }
@@ -435,12 +438,15 @@ export async function runCausalRetrieval(
   if ((stages.traversal || stages.mpfp) && (intent === "WHY" || intent === "ENTITY")) {
     let anchorEmbeddingResult: Awaited<ReturnType<LLM["embed"]>> = null;
     try {
-      anchorEmbeddingResult = await llm.embed(query);
+      const reply = await llm.embed(query);
+      // Judged here too, as the store's embedding path does: an LLM that is not LlamaCpp (an injected one) did not
+      // validate its reply, and a malformed QUERY vector must be refused — and marked — not traversed with.
+      anchorEmbeddingResult = reply?.embedding ? { ...reply, embedding: storableVector(reply.embedding, { context: "query" }) } : reply;
     } catch (e) {
       /* embedding service down — graph legs skipped, fused anchors retained */
       // v0.43.7 (82.2 D4): a REFUSED query vector skips the graph legs the same way, and is MARKED — before,
       // nothing said that the expansion did not run.
-      if (isRefusedEmbedResponse(e)) degraded.push({ leg: "causal:graph", reason: "vector-fault" });
+      if (isRefusedEmbedResponse(e)) degraded.push(markRefusedQuery<CausalDegradedLeg>({ leg: "causal:graph", reason: "vector-fault" }));
     }
     if (anchorEmbeddingResult) {
       let merged: { hash: string; score: number }[] = fused.map(r => ({ hash: r.hash, score: r.score }));

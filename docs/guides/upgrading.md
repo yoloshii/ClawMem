@@ -1,6 +1,6 @@
 # Upgrading ClawMem
 
-Guide for upgrading between released versions. Current: **v0.45.0**.
+Guide for upgrading between released versions. Current: **v0.46.0**.
 
 ClawMem upgrades are designed to be drop-in: pull the new version, restart any long-lived processes, and the SQLite schema auto-migrates on first open. This guide documents per-version specifics for upgrades that have additional considerations beyond the quick path below.
 
@@ -59,6 +59,30 @@ docker compose up -d reranker                      # /v1/rerank on :8090
 **Already on the sidecar?** It stays correct, and nothing requires a change. The Q8_0 GGUF frees about 3 GB of VRAM, is somewhat slower per document, and ranked like the sidecar in a side-by-side comparison ([measurements](inference-services.md#zerank-2-reranker-the-q8_0-gguf-or-the-bf16-sidecar)). To switch, stop the sidecar (`docker compose stop reranker`; its `unless-stopped` policy keeps it down across reboots), start the GGUF on `:8090`, and run `clawmem rerank-health`.
 
 `CLAWMEM_RERANK_URL` already points at `:8090`, so nothing else changes. **zembed-1** (embedding) and **qwen3-reranker-0.6B** (default reranker) are unaffected. See [`extras/rerankers/zerank-2-seq/`](../../extras/rerankers/zerank-2-seq/) for details. zerank-2 has been Apache-2.0 since 2026-07-24, so commercial use is allowed.
+
+---
+
+## v0.46.0: exact filtered vector search and the stored-vector health verdict
+
+No schema change. Restart `clawmem watch` and `clawmem serve`, and reconnect open agent sessions.
+
+**Filtered vector searches** (a collection scope, a date window, the default `_clawmem` exclusion) now return the nearest documents
+inside the filter, where they could come back short. A filter that covers most of a large vault can take longer than before: up to
+3.7 s instead of 2.2 s on a vault of 330,000 vectors ([release notes](../../RELEASE_NOTES.md)). If a client matches on
+`degradedReason`, replace `excluded-dominant` and `cap-truncation` by `round-cap` and `vec-capability`.
+
+**Stored-vector health.** After upgrading, restart the watcher: it starts a one-time scan of its vault's stored vectors in the background (a few
+minutes on a large vault; it pauses between pages so writers and hooks keep going) and records the result in the vault.
+Until then, long-lived processes say once "stored-vector health not checked yet" — not a fault. If the scan finds
+vectors that cannot be scored, every vector search is marked `degraded` until you run `clawmem repair vectors --run`
+(then `clawmem embed`). Other vaults than the watcher's: `clawmem doctor --vectors --full --record --vault-path <path>`.
+
+**Restoring or replacing a vault's files.** Stop EVERY ClawMem process that has the vault open first: the watcher
+(`systemctl --user stop clawmem-watcher`; its background health check runs in the same unit and stops with it), every
+MCP server (one per Claude Code session: end those sessions), `clawmem serve`, and running hooks. Replacing a SQLite
+database under open connections is not supported. A watcher started by hand (not under systemd) leaves its health check
+running after it exits: wait for the check's `clawmem doctor --vectors` process to end, or end it, before replacing.
+Keep `<vault>.vector-health.lock` with the vault, or delete it only while nothing runs.
 
 ---
 

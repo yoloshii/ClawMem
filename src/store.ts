@@ -12,13 +12,14 @@
  *   const store = createStore();
  */
 
-import { monoNow, deadlineAfter, earliest, isExpired, timeoutSignal, type DurationMs, type MonoDeadline, isoNow, toDate, epochNow, epochMs } from "./clock.ts";
+import { monoNow, deadlineAfter, duration, earliest, isExpired, timeoutSignal, type DurationMs, type MonoDeadline, isoNow, toDate, epochNow, epochMs } from "./clock.ts";
 import { COMPACTION_STATE_DDL, fenceEvolutionWriters, notLegacyArtifactSql, notLegacyTaintedEvolutionSql, resetLegacyDerivedNotes } from "./compaction-state.ts";
 import { clampRelationWeight, assertSemanticThreshold } from "./relation-weight.ts";
 import { freshStamp, hasStopStamps, installStopPipelineSchema, stampAssign, stampInsert } from "./stop-schema.ts";
 import { reconcileRestoredSessionDocs } from "./stop-session-docs.ts";
 import { Database } from "bun:sqlite";
 import { openDatabase } from "./sqlite-guard.ts";
+import { healthFaultsFor, loadVectorHealth } from "./vector-health-verdict.ts";
 import { normalizedContent, refuseLeadingMark, stripLeadingMarks } from "./text-policy.ts";
 import { parseSelectorList, refuseMarkedSelector, trimAsciiSpace } from "./selector.ts";
 import { insertContent } from "./content-insert.ts";
@@ -376,7 +377,7 @@ export function explainVecLoadError(
 }
 
 /** Load the sqlite-vec extension, surfacing an actionable error on macOS (Issue #20). */
-function loadVecExtension(db: Database): void {
+export function loadVecExtension(db: Database): void {
   try {
     sqliteVec.load(db);
   } catch (err) {
@@ -1903,6 +1904,10 @@ export function createStore(dbPath?: string, opts?: { readonly?: boolean; busyTi
   // reset to operational value here. For readonly: already set inside the
   // branch above; this assignment is a no-op rewrite to the same value.
   db.exec(`PRAGMA busy_timeout = ${opts?.busyTimeout ?? 5000}`);
+  // The filtered-search capability gate is decided at store open (memoized per process).
+  vecCapability(db);
+  // The stored-vector health verdict is read ONCE here, before any timed leg; legs read the cache.
+  loadVectorHealth(db);
 
   return {
     db,
@@ -4384,6 +4389,65 @@ function distanceOf(distances: Map<string, number>, hashSeq: string): number {
   return distance;
 }
 
+/** The filter fields a vector leg accepts on every surface (in-process, REST, CLI, daemon wrappers). */
+export type VecFilterOpts = { collectionId?: number; collections?: string[]; dateRange?: { start: string; end: string } };
+
+/**
+ * The ONE rule for what counts as a positive filter — a NON-EMPTY `collections`, else a
+ * truthy `collectionId`, or a `dateRange`. `collections: []` and `collectionId: 0` stay unfiltered,
+ * exactly as every hydration site has always treated them.
+ */
+export function effectiveFilter(opts: VecFilterOpts): boolean {
+  return (Array.isArray(opts.collections) && opts.collections.length > 0) || !!opts.collectionId || !!opts.dateRange;
+}
+
+/** A leg's filter fields WITHOUT its deadline — what effectiveFilter and vecPredicateSql take (seam audit: a
+ * MonoDeadline is never erased into a parameter typed without it). */
+function vecFilterOf(opts: VecFilterOpts & { excludeCollections?: string[]; observationsOnly?: boolean; deadline?: MonoDeadline }): VecFilterOpts & { excludeCollections?: string[]; observationsOnly?: boolean } {
+  return { collectionId: opts.collectionId, collections: opts.collections, dateRange: opts.dateRange, excludeCollections: opts.excludeCollections, observationsOnly: opts.observationsOnly };
+}
+
+/** The document join shared by every vector hydration/projection site and by E. */
+const VEC_DOC_JOIN_SQL = `JOIN documents d ON d.hash = cv.hash AND d.active = 1 AND d.invalidated_at IS NULL
+    JOIN content ON content.hash = d.hash`;
+
+/**
+ * The ONE eligibility predicate. It follows `AND ${notLegacyArtifactSql("d", "content.doc")}`
+ * over VEC_DOC_JOIN_SQL at every site — E (the eligible ids), E-round hydration, hydrateVecResults,
+ * hydrateVecResultsClassified and projectVecResults — so they cannot drift. Clause text and order are
+ * the hydration sites' own (collections, else a truthy collectionId; date window; observations).
+ * Exclusions enter the SQL only where the caller asks: E and its hydration; the exclusion-only first
+ * round keeps today's in-JS classification (its excluded-document count is part of the result).
+ */
+function vecPredicateSql(
+  opts: VecFilterOpts & { excludeCollections?: string[]; observationsOnly?: boolean },
+  exclusionsInSql: boolean,
+): { sql: string; params: string[] } {
+  let sql = "";
+  const params: string[] = [];
+  if (opts.collections && opts.collections.length > 0) {
+    sql += ` AND d.collection IN (${opts.collections.map(() => '?').join(',')})`;
+    params.push(...opts.collections);
+  } else if (opts.collectionId) {
+    sql += ` AND d.collection = ?`;
+    params.push(String(opts.collectionId));
+  }
+  // Temporal filter: restrict to date range (UTC ISO timestamps from extractTemporalConstraint).
+  // Content-time predicate — authorship when known, filing time otherwise.
+  if (opts.dateRange) {
+    sql += ` AND COALESCE(d.authored_at, d.modified_at) >= ? AND COALESCE(d.authored_at, d.modified_at) <= ?`;
+    params.push(opts.dateRange.start, opts.dateRange.end);
+  }
+  if (exclusionsInSql && opts.excludeCollections && opts.excludeCollections.length > 0) {
+    sql += ` AND d.collection NOT IN (${opts.excludeCollections.map(() => '?').join(',')})`;
+    params.push(...opts.excludeCollections);
+  }
+  if (opts.observationsOnly) {
+    sql += ` AND d.path LIKE 'observations/%' AND d.observation_type IS NOT NULL`;
+  }
+  return { sql, params };
+}
+
 // Step 1 of vector search — the expensive, off-loadable half: embed the query, guard the monotonic
 // deadline (O1), then run the SYNCHRONOUS sqlite-vec MATCH. Returns raw {hash_seq, distance} hits;
 // collection/date filtering is a Step-2 concern. Split out (BACKLOG Source 46) so the vector-query
@@ -4459,9 +4523,10 @@ export function hydrateVecResults(db: Database, vecResults: { hash_seq: string; 
   const hashSeqs = vecResults.map(r => r.hash_seq);
   const distanceMap = screenedDistances(vecResults);
 
-  // Build query for document lookup (includes fragment metadata)
+  // Build query for document lookup (includes fragment metadata); the filter is the shared eligibility predicate.
   const placeholders = hashSeqs.map(() => '?').join(',');
-  let docSql = `
+  const pred = vecPredicateSql({ collectionId, collections, dateRange }, false);
+  const docSql = `
     SELECT
       cv.hash || '_' || cv.seq as hash_seq,
       cv.hash,
@@ -4474,28 +4539,11 @@ export function hydrateVecResults(db: Database, vecResults: { hash_seq: string; 
       d.modified_at,
       content.doc as body
     FROM content_vectors cv
-    JOIN documents d ON d.hash = cv.hash AND d.active = 1 AND d.invalidated_at IS NULL
-    JOIN content ON content.hash = d.hash
+    ${VEC_DOC_JOIN_SQL}
     WHERE cv.hash || '_' || cv.seq IN (${placeholders})
-      AND ${notLegacyArtifactSql("d", "content.doc")}
+      AND ${notLegacyArtifactSql("d", "content.doc")}${pred.sql}
   `;
-  const params: string[] = [...hashSeqs];
-
-  if (collections && collections.length > 0) {
-    const colPlaceholders = collections.map(() => '?').join(',');
-    docSql += ` AND d.collection IN (${colPlaceholders})`;
-    params.push(...collections);
-  } else if (collectionId) {
-    docSql += ` AND d.collection = ?`;
-    params.push(String(collectionId));
-  }
-
-  // Temporal filter: restrict to date range (UTC ISO timestamps from extractTemporalConstraint).
-  // §51.1: content-time predicate — authorship when known, filing time otherwise.
-  if (dateRange) {
-    docSql += ` AND COALESCE(d.authored_at, d.modified_at) >= ? AND COALESCE(d.authored_at, d.modified_at) <= ?`;
-    params.push(dateRange.start, dateRange.end);
-  }
+  const params: string[] = [...hashSeqs, ...pred.params];
 
   const docRows = db.prepare(docSql).all(...params) as {
     hash_seq: string; hash: string; pos: number; filepath: string;
@@ -4633,7 +4681,8 @@ export function projectVecResults(
   const run = db.transaction(() => {
     // PHASE 1 — metadata + byte length only; content.doc is NEVER selected here.
     const placeholders = hashSeqs.map(() => '?').join(',');
-    let docSql = `
+    const pred = vecPredicateSql({ collectionId: opts.collectionId, collections: opts.collections, dateRange: opts.dateRange }, false);
+    const docSql = `
       SELECT
         cv.hash || '_' || cv.seq as hash_seq,
         cv.hash,
@@ -4646,24 +4695,11 @@ export function projectVecResults(
         d.modified_at,
         length(CAST(content.doc AS BLOB)) as body_bytes
       FROM content_vectors cv
-      JOIN documents d ON d.hash = cv.hash AND d.active = 1 AND d.invalidated_at IS NULL
-      JOIN content ON content.hash = d.hash
+      ${VEC_DOC_JOIN_SQL}
       WHERE cv.hash || '_' || cv.seq IN (${placeholders})
-        AND ${notLegacyArtifactSql("d", "content.doc")}
+        AND ${notLegacyArtifactSql("d", "content.doc")}${pred.sql}
     `;
-    const params: string[] = [...hashSeqs];
-    if (opts.collections && opts.collections.length > 0) {
-      const colPlaceholders = opts.collections.map(() => '?').join(',');
-      docSql += ` AND d.collection IN (${colPlaceholders})`;
-      params.push(...opts.collections);
-    } else if (opts.collectionId) {
-      docSql += ` AND d.collection = ?`;
-      params.push(String(opts.collectionId));
-    }
-    if (opts.dateRange) {
-      docSql += ` AND COALESCE(d.authored_at, d.modified_at) >= ? AND COALESCE(d.authored_at, d.modified_at) <= ?`;
-      params.push(opts.dateRange.start, opts.dateRange.end);
-    }
+    const params: string[] = [...hashSeqs, ...pred.params];
     const docRows = db.prepare(docSql).all(...params) as {
       hash_seq: string; hash: string; pos: number; filepath: string;
       display_path: string; title: string; modified_at: string;
@@ -4740,14 +4776,38 @@ export function projectVecResults(
 // returns the results WITH the count of stored vectors the scan skipped as unusable, so the route can say so.
 // `searchVec` keeps its list return for callers outside this tree; it drops the count (the once-per-process warning
 // still prints), and the call-site census refuses a caller of it under `src/`.
+//
+// A FILTERED call (effectiveFilter) runs the exact filtered core through searchVecDetailed and carries
+// why its leg is degraded, if it is; an UNFILTERED call is the two halves above, unchanged.
 export interface VecSearchResult {
   results: SearchResult[];
   /** Stored vectors this scan met whose returned distance was not usable — dropped, never scored. */
   vectorFaults: number;
   firstFault?: string;
+  /** Set only on a FILTERED call whose leg is degraded: the core's reason (`deadline`, `round-cap`, `vec-capability`,
+   *  or `vector-fault` when faults are the only cause). An unfiltered call reports faults through `vectorFaults` alone. */
+  degradedReason?: VecDegradedReason;
+  /** INTERNAL, never a reply field: the bad stored vectors of the vault's recorded health verdict
+   *  (0 when there is none). The adapters mark the leg `vector-fault` when it is above 0. */
+  healthFaults?: number;
 }
 
 export async function searchVecWithFaults(db: Database, query: string, model: string, limit: number = 20, collectionId?: number, collections?: string[], dateRange?: { start: string; end: string }, deadline?: MonoDeadline): Promise<VecSearchResult> {
+  const found = await searchVecWithFaultsInner(db, query, model, limit, collectionId, collections, dateRange, deadline);
+  const healthFaults = healthFaultsFor(db);
+  return healthFaults > 0 ? { ...found, healthFaults } : found;   // absent when 0: a healthy vault's result is unchanged
+}
+
+async function searchVecWithFaultsInner(db: Database, query: string, model: string, limit: number, collectionId?: number, collections?: string[], dateRange?: { start: string; end: string }, deadline?: MonoDeadline): Promise<VecSearchResult> {
+  if (effectiveFilter({ collectionId, collections, dateRange })) {
+    const det = await searchVecDetailed(db, query, model, limit, { collectionId, collections, dateRange, deadline });
+    return {
+      results: det.results,
+      vectorFaults: det.vectorFaults,
+      ...(det.firstFault === undefined ? {} : { firstFault: det.firstFault }),
+      ...(det.degraded && det.degradedReason ? { degradedReason: det.degradedReason } : {}),
+    };
+  }
   const scan = await searchVecMatch(db, query, model, limit, deadline);
   const results = hydrateVecResults(db, scan.hits, limit, collectionId, collections, dateRange);
   return scan.firstFault === undefined ? { results, vectorFaults: scan.vectorFaults } : { results, vectorFaults: scan.vectorFaults, firstFault: scan.firstFault };
@@ -4777,26 +4837,45 @@ export interface VecSearchDetailedOpts {
   collections?: string[];
   excludeCollections?: string[];
   dateRange?: { start: string; end: string };
-  /** O1: monotonic deadline — the escalation loop and the post-embed guard stop at it. */
+  /** O1: monotonic deadline — the post-embed guard and every checkpoint of a filtered leg stop at it. */
   deadline?: MonoDeadline;
-  /** Override the hard MATCH-depth cap (default 4096). Primarily for tests. */
+  /** Override the hard MATCH-depth cap (default 4096): the first round of an unfiltered or
+   * exclusion-only leg, and the per-round k of every E round. Primarily for tests. */
   escalationCap?: number;
   /** WHY observation lane (v0.32.0): restrict candidates to `_clawmem` observation documents
-   * (path 'observations/%' + observation_type set) inside the hydration SQL, so the escalation
-   * loop fills `limit` with eligible observations by construction. */
+   * (path 'observations/%' + observation_type set) inside the eligibility SQL, so `limit` is
+   * filled with eligible observations by construction. A positive filter. */
   observationsOnly?: boolean;
 }
+
+/** Why a vector leg is marked degraded. The exact filtered search produces `deadline` (a checkpoint found the
+ * leg's deadline passed: the result is what was held), `round-cap` (R_MAX rounds without filling
+ * `limit`) and `vec-capability` (the loaded sqlite-vec failed the allowlist or the self-check:
+ * today's unfiltered-scan path ran instead of the verified one — on EVERY filtered leg that finishes in time, so
+ * the result may still be complete; a fallback leg cut by its deadline is marked `deadline`, as in the core).
+ * `vector-fault` (v0.43.7): the scan skipped stored vectors whose distance was not usable; it is the reason only
+ * when no other one applies, and `vectorFaults` carries the count either way.
+ * `excluded-dominant` / `cap-truncation` are no longer produced;
+ * they stay for consumers that switch on them. */
+export type VecDegradedReason = "excluded-dominant" | "cap-truncation" | "deadline" | "round-cap" | "vec-capability" | "vector-fault";
 
 export interface VecSearchDetailedResult {
   results: SearchResult[];
   degraded: boolean;
-  degradedReason?: "excluded-dominant" | "cap-truncation" | "vector-fault";
+  degradedReason?: VecDegradedReason;
   scannedFragments: number;
   excludedDocsSeen: number;
   /** v0.43.7 (82.2 D4): stored vectors this scan met whose returned distance was not usable — dropped, never scored. */
   vectorFaults: number;
   /** The `hash_seq` of the first of them (for the warning and the doctor). */
   firstFault?: string;
+  /** KNN rounds the leg ran — set on filtered and exclusion-only legs only. */
+  rounds?: number;
+  /** E hits that failed hydration inside the leg's own snapshot (an invariant
+   * violation, logged once per process) — set on legs that ran an E round. */
+  invariantDrops?: number;
+  /** INTERNAL, never a reply field: see VecSearchResult.healthFaults. */
+  healthFaults?: number;
 }
 
 // Hard MATCH-depth cap for exclusion escalation. Exhausting a 60k+ table per query is a
@@ -4818,7 +4897,8 @@ function hydrateVecResultsClassified(
   const hashSeqs = vecResults.map(r => r.hash_seq);
   const distanceMap = screenedDistances(vecResults);
   const placeholders = hashSeqs.map(() => '?').join(',');
-  let docSql = `
+  const pred = vecPredicateSql(vecFilterOf(opts), false); // exclusions stay classified in JS below, to be counted
+  const docSql = `
     SELECT
       cv.hash || '_' || cv.seq as hash_seq,
       cv.hash,
@@ -4832,29 +4912,11 @@ function hydrateVecResultsClassified(
       d.modified_at,
       content.doc as body
     FROM content_vectors cv
-    JOIN documents d ON d.hash = cv.hash AND d.active = 1 AND d.invalidated_at IS NULL
-    JOIN content ON content.hash = d.hash
+    ${VEC_DOC_JOIN_SQL}
     WHERE cv.hash || '_' || cv.seq IN (${placeholders})
-      AND ${notLegacyArtifactSql("d", "content.doc")}
+      AND ${notLegacyArtifactSql("d", "content.doc")}${pred.sql}
   `;
-  const params: string[] = [...hashSeqs];
-
-  if (opts.collections && opts.collections.length > 0) {
-    const colPlaceholders = opts.collections.map(() => '?').join(',');
-    docSql += ` AND d.collection IN (${colPlaceholders})`;
-    params.push(...opts.collections);
-  } else if (opts.collectionId) {
-    docSql += ` AND d.collection = ?`;
-    params.push(String(opts.collectionId));
-  }
-  if (opts.dateRange) {
-    // §51.1: content-time predicate — authorship when known, filing time otherwise.
-    docSql += ` AND COALESCE(d.authored_at, d.modified_at) >= ? AND COALESCE(d.authored_at, d.modified_at) <= ?`;
-    params.push(opts.dateRange.start, opts.dateRange.end);
-  }
-  if (opts.observationsOnly) {
-    docSql += ` AND d.path LIKE 'observations/%' AND d.observation_type IS NOT NULL`;
-  }
+  const params: string[] = [...hashSeqs, ...pred.params];
 
   const docRows = db.prepare(docSql).all(...params) as {
     hash_seq: string; hash: string; pos: number; collection: string; filepath: string;
@@ -4901,26 +4963,21 @@ function hydrateVecResultsClassified(
 }
 
 /**
- * Eval-only + internal core: detailed vector search from a PRECOMPUTED query vector.
- * Runs the SAME shared compatibility guard as the production path (T3-M2/T4-M4) — the
- * endpointModel MUST come from the actual embed response that produced the vector.
- * Synchronous (MATCH + hydration only); writes nothing.
+ * Today's detailed vector search, unchanged: one MATCH at limit*3, and the ×3 escalation loop
+ * when an exclusion or `observationsOnly` is set. It stays in use for UNFILTERED calls (one round,
+ * byte-identical) and as "today's path" when the loaded sqlite-vec fails the E capability
+ * gate. For that caller only (it passes `phase`) it adds the after-MATCH deadline checkpoint: `cut`
+ * reports a leg stopped there, holding the previous round's documents.
  */
-export function searchVecDetailedWithVector(
+function legacyVecDetailed(
   db: Database,
-  queryVec: { embedding: Float32Array; endpointModel: string },
-  limit: number = 20,
-  opts: VecSearchDetailedOpts = {}
-): VecSearchDetailedResult {
-  const empty: VecSearchDetailedResult = { results: [], degraded: false, scannedFragments: 0, excludedDocsSeen: 0, vectorFaults: 0 };
-  const tableExists = db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='vectors_vec'`).get();
-  if (!tableExists) return empty;
-
-  assertQueryVectorCompatible(db, queryVec.endpointModel, queryVec.embedding.length);
-
+  queryVec: { embedding: Float32Array },
+  limit: number,
+  opts: VecSearchDetailedOpts,
+  tableRows: number,
+  phase?: (p: string) => void, // the capability fallback's checkpoints; unfiltered calls pass none
+): { result: VecSearchDetailedResult; rounds: number; cut: boolean } {
   const exclude = new Set(opts.excludeCollections ?? []);
-  const tableRows = (db.prepare(`SELECT count(*) as c FROM vectors_vec`).get() as { c: number }).c;
-  if (tableRows === 0) return empty;
   const hardCap = opts.escalationCap ?? VEC_ESCALATION_HARD_CAP;
   const effectiveCap = Math.min(hardCap, tableRows);
 
@@ -4931,6 +4988,8 @@ export function searchVecDetailedWithVector(
   let vectorFaults = 0;
   let firstFault: string | undefined;
   let classified: ReturnType<typeof hydrateVecResultsClassified> = { results: [], allowedDocs: 0, excludedDocsSeen: 0 };
+  let rounds = 0;
+  let cut = false;
 
   // Escalation loop (filtering callers only): grow MATCH depth x3 until `limit` allowed
   // DOCUMENTS (post-dedup) hydrate, the effective cap is hit, or the deadline passes.
@@ -4948,7 +5007,14 @@ export function searchVecDetailedWithVector(
     scan = screenVecHits(matchStmt.all(queryVec.embedding, k) as { hash_seq: string; distance: unknown }[]);
     vectorFaults = Math.max(vectorFaults, scan.vectorFaults);
     firstFault ??= scan.firstFault;
+    rounds++;
+    phase?.(`match:${rounds}`);
+    // The deadline on the capability fallback: one that passed by this MATCH leaves its hits unhydrated; what is
+    // held is the previous round's documents. Only the fallback passes `phase`, so unfiltered calls are unchanged.
+    // The faults this MATCH met are counted before the cut: the scan met them whether or not its hits are used.
+    if (phase && opts.deadline !== undefined && isExpired(opts.deadline)) { cut = true; break; }
     classified = hydrateVecResultsClassified(db, scan.hits, limit, opts, exclude);
+    phase?.(`hydrate:${rounds}`);
     const done =
       !(filteringActive || vectorFaults > 0) ||
       classified.allowedDocs >= limit ||
@@ -4961,7 +5027,7 @@ export function searchVecDetailedWithVector(
 
   // Degraded contract (T4-M1 + T5-M2): only the HARD cap preventing an exhaustive scan
   // counts — scanning the whole (sub-cap) table is ordinary corpus exhaustion, no marker.
-  const scannedFragments = scan.scanned;
+  const scannedFragments = scan.scanned; // the last MATCH's rows, hydrated or cut (as the E core counts them)
   let degraded = false;
   let degradedReason: VecSearchDetailedResult["degradedReason"];
   const underfilled = classified.allowedDocs < limit;
@@ -4978,21 +5044,476 @@ export function searchVecDetailedWithVector(
   }
 
   return {
-    results: classified.results,
-    degraded,
-    degradedReason,
-    scannedFragments,
-    excludedDocsSeen: classified.excludedDocsSeen,
-    vectorFaults,
-    ...(firstFault === undefined ? {} : { firstFault }),
+    result: {
+      results: classified.results,
+      degraded,
+      degradedReason,
+      scannedFragments,
+      excludedDocsSeen: classified.excludedDocsSeen,
+      vectorFaults,
+      ...(firstFault === undefined ? {} : { firstFault }),
+    },
+    rounds,
+    cut,
   };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Exact filtered vector search: the eligible-id prefilter (option E)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Hard cap on KNN rounds per leg, counting the global first round of an exclusion-only leg. */
+export const VEC_R_MAX = 8;
+
+/** The first E round's size: a positive leg asks for at least VEC_K1_PER_DOC fragments per
+ * requested document, and on a small E for limit·⌈VEC_K1_BUDGET / |E|⌉, so the KNN's k·|E| work stays bounded while
+ * crowded small sets rarely need a second scan of E. The exclusion-only fallback's first E round asks for limit×3.
+ * Later rounds ask for min(cap, |E|). k₁ moves cost between rounds; it never changes a completed
+ * leg's result. The constants were calibrated on one vault and one machine. */
+export const VEC_K1_PER_DOC = 6;
+export const VEC_K1_BUDGET = 2 ** 18;
+
+export function vecFirstRoundK(mode: "positive" | "exclusion-only", limit: number, eSize: number, roundCap: number): number {
+  const want = mode === "positive"
+    ? limit * Math.max(VEC_K1_PER_DOC, Math.ceil(VEC_K1_BUDGET / Math.max(1, eSize)))
+    : limit * 3;
+  return Math.min(want, eSize, roundCap);
+}
+
+/** The sqlite-vec builds that passed the pin tests. A newer build joins this list and package.json's
+ * range together, after the pin tests pass on it (release checklist). */
+export const VEC_E_ALLOWLIST: readonly string[] = ["v0.1.7-alpha.2", "v0.1.9"];
+
+export type VecCapability = { ok: boolean; version: string | null; reason?: string };
+
+let vecCapabilityVerdict: VecCapability | null = null;
+let vecCapabilityWarned = false;
+let vecInvariantWarned = false;
+let vecPhaseTestHook: ((phase: string) => void) | null = null;
+let vecFirstRoundKTestOverride: typeof vecFirstRoundK | null = null;
+
+/** Test seam: run the core under another first-round policy (e.g. limit*3 / min(cap, |E|))
+ * to check that completed legs agree and degraded legs return prefixes. `null` restores vecFirstRoundK. */
+export function setVecFirstRoundKForTests(fn: typeof vecFirstRoundK | null): void {
+  vecFirstRoundKTestOverride = fn;
+}
+
+/** In-memory self-check of E's query shape on the loaded build: four rows; the `json_each`
+ * form must return the exact top-k of its id set, and a one-id list exactly one row. */
+function vecSelfCheck(): boolean {
+  const m = openDatabase(":memory:");
+  try {
+    loadVecExtension(m);
+    m.exec(`CREATE VIRTUAL TABLE selfcheck USING vec0(hash_seq TEXT PRIMARY KEY, embedding float[2] distance_metric=cosine)`);
+    const ins = m.prepare(`INSERT INTO selfcheck (hash_seq, embedding) VALUES (?, ?)`);
+    const points: [string, number][] = [["a_0", 0], ["b_0", 0.3], ["c_0", 0.6], ["d_0", 0.9]];
+    for (const [id, angle] of points) ins.run(id, new Float32Array([Math.cos(angle), Math.sin(angle)]));
+    const knn = m.prepare(`SELECT hash_seq FROM selfcheck WHERE embedding MATCH ? AND k = ? AND hash_seq IN (SELECT value FROM json_each(?))`);
+    const q = new Float32Array([1, 0]);
+    const topTwo = (knn.all(q, 2, JSON.stringify(["d_0", "b_0", "c_0"])) as { hash_seq: string }[]).map(r => r.hash_seq);
+    const one = (knn.all(q, 4, JSON.stringify(["c_0"])) as { hash_seq: string }[]).map(r => r.hash_seq);
+    return topTwo.join(",") === "b_0,c_0" && one.join(",") === "c_0";
+  } finally {
+    m.close();
+  }
+}
+
+/**
+ * The runtime guard, evaluated at store open (createStore) and memoized for the process: every
+ * connection in a process loads the same sqlite-vec file. E runs only when the vault connection's
+ * `vec_version()` is on VEC_E_ALLOWLIST AND the in-memory self-check passes; otherwise every
+ * filtered leg takes today's path, marked `vec-capability`. TEST-ONLY seams: CLAWMEM_TEST_VEC_VERSION
+ * (a pretend version) and CLAWMEM_TEST_VEC_SELFCHECK_FAIL=1, re-read after resetVecCapabilityForTests().
+ */
+export function vecCapability(db: Database): VecCapability {
+  if (vecCapabilityVerdict) return vecCapabilityVerdict;
+  let verdict: VecCapability;
+  try {
+    const version = process.env.CLAWMEM_TEST_VEC_VERSION
+      || (db.prepare(`SELECT vec_version() AS v`).get() as { v: string }).v;
+    if (!VEC_E_ALLOWLIST.includes(version)) {
+      verdict = { ok: false, version, reason: `sqlite-vec ${version} is not on the filtered-search allowlist (${VEC_E_ALLOWLIST.join(", ")})` };
+    } else if (process.env.CLAWMEM_TEST_VEC_SELFCHECK_FAIL === "1" || !vecSelfCheck()) {
+      verdict = { ok: false, version, reason: `sqlite-vec ${version} failed the filtered-search self-check` };
+    } else {
+      verdict = { ok: true, version };
+    }
+  } catch (e) {
+    verdict = { ok: false, version: null, reason: `the filtered-search self-check could not run: ${(e as Error).message}` };
+  }
+  vecCapabilityVerdict = verdict;
+  return verdict;
+}
+
+/** TEST-ONLY: forget the memoized capability verdict and its one-time warning. */
+export function resetVecCapabilityForTests(): void {
+  vecCapabilityVerdict = null;
+  vecCapabilityWarned = false;
+}
+
+function warnOnceVecCapability(cap: VecCapability): void {
+  if (vecCapabilityWarned) return;
+  vecCapabilityWarned = true;
+  console.error(`[clawmem] filtered vector search falls back to the unfiltered scan and can return fewer results than asked (degraded: vec-capability): ${cap.reason ?? "capability check failed"}`);
+}
+
+/**
+ * TEST-ONLY phase seams. A hook set here runs at every checkpoint phase (a test's
+ * concurrent commit); CLAWMEM_TEST_VEC_PHASE=<phase> with CLAWMEM_TEST_VEC_PHASE_DELAY_MS=<ms>
+ * busy-waits at one phase so a deadline test lands expiry exactly there. Phases: `eligibility`
+ * (after E and the first id list are built), `match:<n>` (after round n's MATCH), `hydrate:<n>`
+ * (after round n's hydration), `final` (inside the final hydration). Both are no-ops unless set.
+ */
+export function setVecPhaseHookForTests(hook: ((phase: string) => void) | null): void {
+  vecPhaseTestHook = hook;
+}
+
+function vecPhase(phase: string): void {
+  if (vecPhaseTestHook) vecPhaseTestHook(phase);
+  if (process.env.CLAWMEM_TEST_VEC_PHASE !== phase) return;
+  const ms = Number(process.env.CLAWMEM_TEST_VEC_PHASE_DELAY_MS);
+  if (!Number.isFinite(ms) || ms <= 0) return;
+  const until = deadlineAfter(monoNow(), duration(ms));
+  while (!isExpired(until)) { /* synchronous — models a slow phase; no timer can fire */ }
+}
+
+/** "<hash>_<seq>" → hash. `seq` is an integer, so the last underscore separates them. */
+function vecHashOf(hashSeq: string): string {
+  return hashSeq.slice(0, hashSeq.lastIndexOf("_"));
+}
+
+type VecERow = {
+  hash_seq: string; hash: string; seq: number; pos: number;
+  fragment_type: string | null; fragment_label: string | null;
+  collection: string; filepath: string; display_path: string; title: string; modified_at: string;
+};
+
+/** E: the eligible ids, grouped by content hash so a round can drop every id of a hash at once.
+ * DISTINCT: a hash with several eligible documents (aliases) lists each fragment once. */
+function vecEligibleSet(db: Database, opts: VecSearchDetailedOpts): Map<string, number[]> {
+  const pred = vecPredicateSql(vecFilterOf(opts), true);
+  const rows = db.prepare(`
+    SELECT DISTINCT cv.hash AS hash, cv.seq AS seq
+    FROM content_vectors cv
+    ${VEC_DOC_JOIN_SQL}
+    WHERE ${notLegacyArtifactSql("d", "content.doc")}${pred.sql}
+  `).all(...pred.params) as { hash: string; seq: number }[];
+  const byHash = new Map<string, number[]>();
+  for (const r of rows) {
+    const seqs = byHash.get(r.hash);
+    if (seqs) seqs.push(r.seq); else byHash.set(r.hash, [r.seq]);
+  }
+  return byHash;
+}
+
+/** One E round's hydration, metadata only (bodies come once, for the kept documents): the hits'
+ * fragments joined to their documents under the SAME predicate as E, in the leg's snapshot. The join is
+ * VEC_DOC_JOIN_SQL's, written out with a fixed order: the hit list drives (CROSS JOIN) and each hit's
+ * documents come from the hash index (INDEXED BY, when the vault has it) — ClawMem keeps no planner
+ * statistics, and the default plan scanned the whole hit list once per fragment of the filtered collection. */
+function hydrateVecERound(db: Database, hits: { hash_seq: string }[], opts: VecSearchDetailedOpts): VecERow[] {
+  if (hits.length === 0) return [];
+  const pred = vecPredicateSql(vecFilterOf(opts), true);
+  // Every writable open creates idx_documents_hash; a read-only open of an older vault may lack it, and a
+  // hint naming a missing index is an SQL error, so the hint is added only when the index exists.
+  const hashIndexHint = db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_documents_hash'`).get()
+    ? " INDEXED BY idx_documents_hash" : "";
+  const pairs = JSON.stringify(hits.map(h => {
+    const cut = h.hash_seq.lastIndexOf("_");
+    return [h.hash_seq.slice(0, cut), Number(h.hash_seq.slice(cut + 1))];
+  }));
+  return db.prepare(`
+    SELECT
+      cv.hash || '_' || cv.seq AS hash_seq,
+      cv.hash, cv.seq, cv.pos, cv.fragment_type, cv.fragment_label,
+      d.collection,
+      'clawmem://' || d.collection || '/' || d.path AS filepath,
+      d.collection || '/' || d.path AS display_path,
+      d.title,
+      d.modified_at
+    FROM json_each(?) j
+    CROSS JOIN content_vectors cv ON cv.hash = json_extract(j.value, '$[0]') AND cv.seq = json_extract(j.value, '$[1]')
+    CROSS JOIN documents d${hashIndexHint} ON d.hash = cv.hash AND d.active = 1 AND d.invalidated_at IS NULL
+    CROSS JOIN content ON content.hash = d.hash
+    WHERE ${notLegacyArtifactSql("d", "content.doc")}${pred.sql}
+  `).all(pairs, ...pred.params) as VecERow[];
+}
+
+/**
+ * The core for filtered and exclusion-only legs, inside ONE read transaction so E,
+ * every KNN round and every hydration see one snapshot:
+ *  - positive filter (collections, collectionId, dateRange, observationsOnly; exclusions may ride
+ *    along): E from round 1, k = vecFirstRoundK (limit · max(6, ⌈2¹⁸/|E|⌉), at most |E| and cap), then
+ *    min(cap, |E|);
+ *  - exclusion only: round 1 is today's global MATCH + classified hydration — filled or exhausted,
+ *    it returns today's result unchanged; underfilled, E over the exclusion's eligible set
+ *    (minus the hash of every document round 1 hydrated) replaces today's ×3 escalation, its first E round at
+ *    min(limit*3, |E|, cap), then min(cap, |E|).
+ * Each E round keeps a document's best fragment (ties: lowest seq among the returned hits), adds new
+ * documents by (distance, filepath), then drops every id of every hash it hit. Stops when `limit` is
+ * held, E is exhausted, or VEC_R_MAX rounds ran (`round-cap`). Deadline checkpoints after
+ * eligibility, after each MATCH, between rounds and after the final hydration return what is held,
+ * marked `deadline`.
+ */
+function vecSearchCore(
+  db: Database,
+  queryVec: { embedding: Float32Array; endpointModel: string },
+  limit: number,
+  opts: VecSearchDetailedOpts,
+  mode: "positive" | "exclusion-only"
+): VecSearchDetailedResult {
+  const deadline = opts.deadline;
+  const expired = (): boolean => deadline !== undefined && isExpired(deadline);
+  const roundCap = Math.min(opts.escalationCap ?? VEC_ESCALATION_HARD_CAP, VEC_ESCALATION_HARD_CAP);
+  const knnStmt = db.prepare(`SELECT hash_seq, distance FROM vectors_vec WHERE embedding MATCH ? AND k = ? AND hash_seq IN (SELECT value FROM json_each(?))`);
+
+  const leg = db.transaction((): VecSearchDetailedResult => {
+    // Nothing has been read inside the transaction at this seam, so a commit made here (a concurrent writer in the
+    // tests) lands before the leg's snapshot. The compatibility reads and the count below then see exactly the table
+    // every round sees: round 1's "whole table seen" test cannot act on a stale count.
+    vecPhase("begin");
+    assertQueryVectorCompatible(db, queryVec.endpointModel, queryVec.embedding.length);
+    const tableRows = (db.prepare(`SELECT count(*) as c FROM vectors_vec`).get() as { c: number }).c;
+    if (tableRows === 0 || limit <= 0) return { results: [], degraded: false, scannedFragments: 0, excludedDocsSeen: 0, vectorFaults: 0 };
+    let rounds = 0;
+    let scanned = 0;
+    let invariantDrops = 0;
+    // v0.43.7 inside the core: every MATCH's rows pass screenVecHits. A faulted row is dropped and counted,
+    // and its id leaves E alone (its document's best usable fragment is not known from it), so no round asks for it
+    // again. Rounds query disjoint ids, so the counts ADD (the global rescans of legacyVecDetailed take the max).
+    let vectorFaults = 0;
+    let firstFault: string | undefined;
+    const countFaults = (scan: VecScan): void => {
+      vectorFaults += scan.vectorFaults;
+      firstFault ??= scan.firstFault;
+    };
+    const faultFields = (): { vectorFaults: number; firstFault?: string } =>
+      firstFault === undefined ? { vectorFaults } : { vectorFaults, firstFault };
+    /** Screen one MATCH's rows; also name every faulted id (VecScan names only the first). */
+    const screenRound = (rows: { hash_seq: string; distance: unknown }[]): { scan: VecScan; faulted: string[] } => {
+      const scan = screenVecHits(rows);
+      countFaults(scan);
+      if (scan.vectorFaults === 0) return { scan, faulted: [] };
+      const usable = new Set(scan.hits.map(h => h.hash_seq));
+      return { scan, faulted: rows.filter(r => !usable.has(r.hash_seq)).map(r => r.hash_seq) };
+    };
+    /** Drop ONE id from E: `hash`'s other fragments stay eligible. */
+    const dropId = (hashSeq: string): void => {
+      const cut = hashSeq.lastIndexOf("_");
+      const hash = hashSeq.slice(0, cut);
+      const seq = Number(hashSeq.slice(cut + 1));
+      const seqs = byHash.get(hash);
+      if (!seqs) return;
+      const kept = seqs.filter(x => x !== seq);
+      if (kept.length > 0) byHash.set(hash, kept); else byHash.delete(hash);
+    };
+    let excludedDocsSeen = 0;
+    let prefix: SearchResult[] = [];             // exclusion-only round 1's documents, today's order
+    const held: { row: VecERow; dist: number }[] = []; // E documents, bodies fetched at the end
+    const heldPaths = new Set<string>();
+    let byHash: Map<string, number[]>;
+
+    const finish = (reason?: VecDegradedReason): VecSearchDetailedResult => {
+      vecPhase("final");
+      const bodyStmt = db.prepare(`SELECT doc FROM content WHERE hash = ?`);
+      const eResults: SearchResult[] = held.map(({ row, dist }) => {
+        const body = (bodyStmt.get(row.hash) as { doc: string } | null)?.doc ?? "";
+        return {
+          filepath: row.filepath,
+          displayPath: row.display_path,
+          title: row.title,
+          hash: row.hash,
+          docid: getDocid(row.hash),
+          collectionName: row.collection,
+          modifiedAt: row.modified_at || "",
+          bodyLength: body.length,
+          body,
+          context: getContextForFile(db, row.filepath),
+          score: 1 - dist,
+          source: "vec" as const,
+          chunkPos: row.pos,
+          fragmentType: row.fragment_type ?? undefined,
+          fragmentLabel: row.fragment_label ?? undefined,
+        };
+      });
+      // After the final hydration: a leg that finished late is marked, its documents kept. A leg that met
+      // faults is marked `vector-fault` when no other reason applies; `vectorFaults` carries the count either way.
+      const degradedReason = reason ?? (expired() ? "deadline" : vectorFaults > 0 ? "vector-fault" : undefined);
+      return {
+        results: [...prefix, ...eResults].slice(0, limit),
+        degraded: degradedReason !== undefined,
+        degradedReason,
+        scannedFragments: scanned,
+        excludedDocsSeen,
+        rounds,
+        invariantDrops,
+        ...faultFields(),
+      };
+    };
+
+    if (mode === "exclusion-only") {
+      const exclude = new Set(opts.excludeCollections ?? []);
+      const effectiveCap = Math.min(opts.escalationCap ?? VEC_ESCALATION_HARD_CAP, tableRows);
+      const k = Math.min(limit * 3, effectiveCap);
+      const { scan: scan1, faulted: faulted1 } = screenRound(db.prepare(`SELECT hash_seq, distance FROM vectors_vec WHERE embedding MATCH ? AND k = ?`)
+        .all(queryVec.embedding, k) as { hash_seq: string; distance: unknown }[]);
+      vecPhase("match:1");
+      // After the MATCH, before hydration. Reachable only with a deadline: calls without one keep today's
+      // result field for field.
+      if (expired()) { rounds = 1; scanned = scan1.scanned; return finish("deadline"); }
+      const classified = hydrateVecResultsClassified(db, scan1.hits, limit, opts, exclude);
+      vecPhase("hydrate:1");
+      // Filled, or the whole table seen: today's result, field for field; a leg that got here after its
+      // deadline keeps those documents, marked `deadline` like every other late leg. A round 1 that met faults
+      // and is neither filled nor exhausted continues in E, like any other underfilled round 1.
+      if (classified.allowedDocs >= limit || scan1.scanned < k || k >= tableRows) {
+        if (expired()) return { results: classified.results, degraded: true, degradedReason: "deadline", scannedFragments: scan1.scanned, excludedDocsSeen: classified.excludedDocsSeen, rounds: 1, invariantDrops: 0, ...faultFields() };
+        if (vectorFaults > 0) return { results: classified.results, degraded: true, degradedReason: "vector-fault", scannedFragments: scan1.scanned, excludedDocsSeen: classified.excludedDocsSeen, ...faultFields() };
+        return { results: classified.results, degraded: false, degradedReason: undefined, scannedFragments: scan1.scanned, excludedDocsSeen: classified.excludedDocsSeen, vectorFaults: 0 };
+      }
+      rounds = 1;
+      scanned = scan1.scanned;
+      excludedDocsSeen = classified.excludedDocsSeen;
+      prefix = classified.results;
+      for (const r of prefix) heldPaths.add(r.filepath);
+      if (expired()) return finish("deadline");
+      // Round 1's documents are an exact prefix of the allowed ranking (any allowed vector it missed
+      // is at least as far as its k-th hit); E continues after them.
+      byHash = vecEligibleSet(db, opts);
+      // Remove only the hashes whose documents HYDRATED in round 1 (all held, since round 1 underfilled). A raw hit
+      // that did not hydrate — an orphan vector row with no fragment metadata — must not remove its hash: the
+      // document's other, usable fragments stay eligible.
+      for (const r of prefix) byHash.delete(r.hash);
+      for (const id of faulted1) dropId(id);
+    } else {
+      byHash = vecEligibleSet(db, opts);
+    }
+    if (byHash.size === 0) return finish(); // E empty (or wholly seen by round 1): no MATCH issued
+
+    let firstERound = true; // the first E round's k comes from vecFirstRoundK, on both paths
+    let eligibilityChecked = false;
+    for (;;) {
+      if (rounds >= VEC_R_MAX) return finish("round-cap");
+      const ids: string[] = [];
+      for (const [hash, seqs] of byHash) for (const seq of seqs) ids.push(`${hash}_${seq}`);
+      const idsJson = JSON.stringify(ids);
+      if (!eligibilityChecked) {
+        // Checkpoint after eligibility + the first id list, on BOTH paths.
+        eligibilityChecked = true;
+        vecPhase("eligibility");
+        if (expired()) return finish("deadline");
+      }
+      const k = firstERound
+        ? (vecFirstRoundKTestOverride ?? vecFirstRoundK)(mode, limit, ids.length, roundCap)
+        : Math.min(roundCap, ids.length);
+      const { scan, faulted } = screenRound(knnStmt.all(queryVec.embedding, k, idsJson) as { hash_seq: string; distance: unknown }[]);
+      const hits = scan.hits;
+      rounds++;
+      scanned += scan.scanned;
+      vecPhase(`match:${rounds}`);
+      if (expired()) return finish("deadline");
+
+      const rows = hydrateVecERound(db, hits, opts);
+      vecPhase(`hydrate:${rounds}`);
+      const dist = new Map(hits.map(h => [h.hash_seq, h.distance]));
+      const hydratedIds = new Set<string>();
+      const best = new Map<string, { row: VecERow; dist: number }>();
+      for (const row of rows) {
+        hydratedIds.add(row.hash_seq);
+        const d = dist.get(row.hash_seq);
+        if (d === undefined) continue;
+        const cur = best.get(row.filepath);
+        if (!cur || d < cur.dist || (d === cur.dist && row.seq < cur.row.seq)) best.set(row.filepath, { row, dist: d });
+      }
+      const drops = hits.filter(h => !hydratedIds.has(h.hash_seq)).length;
+      if (drops > 0) {
+        invariantDrops += drops;
+        if (!vecInvariantWarned) {
+          vecInvariantWarned = true;
+          console.error(`[clawmem] filtered vector search: ${drops} eligible hit(s) failed hydration inside the leg's own snapshot (invariant violation; counted in invariantDrops, not retried)`);
+        }
+      }
+      const fresh = [...best.values()]
+        .filter(b => !heldPaths.has(b.row.filepath))
+        .sort((a, b) => a.dist - b.dist || (a.row.filepath < b.row.filepath ? -1 : a.row.filepath > b.row.filepath ? 1 : 0));
+      for (const b of fresh) {
+        if (prefix.length + held.length >= limit) break;
+        held.push(b);
+        heldPaths.add(b.row.filepath);
+      }
+      for (const h of hits) byHash.delete(vecHashOf(h.hash_seq));
+      for (const id of faulted) dropId(id);
+
+      if (prefix.length + held.length >= limit) return finish();
+      if (scan.scanned < k || byHash.size === 0) return finish(); // E exhausted (a faulted row counts as a returned one)
+      if (expired()) return finish("deadline");
+      firstERound = false;
+    }
+  });
+  return leg();
+}
+
+/**
+ * Detailed vector search from a PRECOMPUTED query vector — eval-only entry and the internal core
+ * every detailed caller reaches. Runs the SAME shared compatibility guard as the production path
+ * — the endpointModel MUST come from the actual embed response that produced the
+ * vector. Synchronous (MATCH + hydration only); writes nothing.
+ *
+ * An unfiltered call is today's single round; a positive filter or an exclusion runs
+ * the E core — or, when the loaded sqlite-vec fails the capability gate, today's path marked
+ * `vec-capability`.
+ */
+export function searchVecDetailedWithVector(
+  db: Database,
+  queryVec: { embedding: Float32Array; endpointModel: string },
+  limit: number = 20,
+  opts: VecSearchDetailedOpts = {}
+): VecSearchDetailedResult {
+  const empty: VecSearchDetailedResult = { results: [], degraded: false, scannedFragments: 0, excludedDocsSeen: 0, vectorFaults: 0 };
+  const tableExists = db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='vectors_vec'`).get();
+  if (!tableExists) return empty;
+
+  const positive = effectiveFilter(vecFilterOf(opts)) || !!opts.observationsOnly;
+  const exclusionOnly = !positive && (opts.excludeCollections?.length ?? 0) > 0;
+  if (!positive && !exclusionOnly) {
+    // Unfiltered: today's single round, unchanged.
+    assertQueryVectorCompatible(db, queryVec.endpointModel, queryVec.embedding.length);
+    const tableRows = (db.prepare(`SELECT count(*) as c FROM vectors_vec`).get() as { c: number }).c;
+    if (tableRows === 0) return empty;
+    return legacyVecDetailed(db, queryVec, limit, opts, tableRows).result;
+  }
+
+  // A filtered leg whose deadline passed before its transaction opens runs no round.
+  if (opts.deadline !== undefined && isExpired(opts.deadline)) return { ...empty, degraded: true, degradedReason: "deadline", rounds: 0 };
+
+  const cap = vecCapability(db);
+  if (!cap.ok) {
+    // Today's path, in ONE read transaction like the E core: the compatibility reads, the count, every
+    // MATCH and its hydration share one snapshot. EVERY filtered leg is marked `vec-capability` (filled or exhausted
+    // ones too: the exact path did not run) and the warning is given once. The deadline checkpoints hold here as in the
+    // core: a leg cut after a MATCH, or finishing after its deadline, returns what it holds marked `deadline`.
+    const fallback = db.transaction((): VecSearchDetailedResult => {
+      vecPhase("begin");
+      assertQueryVectorCompatible(db, queryVec.endpointModel, queryVec.embedding.length);
+      const tableRows = (db.prepare(`SELECT count(*) as c FROM vectors_vec`).get() as { c: number }).c;
+      if (tableRows === 0 || limit <= 0) return empty;
+      const { result, rounds, cut } = legacyVecDetailed(db, queryVec, limit, opts, tableRows, vecPhase);
+      warnOnceVecCapability(cap);
+      const late = cut || (opts.deadline !== undefined && isExpired(opts.deadline));
+      const reason: VecDegradedReason = late ? "deadline" : "vec-capability";
+      return { ...result, degraded: true, degradedReason: reason, rounds };
+    });
+    return fallback();
+  }
+  return vecSearchCore(db, queryVec, limit, opts, positive ? "positive" : "exclusion-only");
 }
 
 /**
  * Detailed vector search — embeds the query, then delegates to the precomputed-vector core.
  * The entry for every exclusion-enabled caller; carries the FULL searchVec parameter surface
  * (collections / collectionId / dateRange / deadline) so temporal RRF is never contaminated
- * by dropped filters (T6-H2).
+ * by dropped filters. A filtered or exclusion-only leg whose deadline passed
+ * before round 1 returns [] marked `deadline`; an unfiltered one keeps today's unmarked [].
  */
 export async function searchVecDetailed(
   db: Database,
@@ -5001,13 +5522,30 @@ export async function searchVecDetailed(
   limit: number = 20,
   opts: VecSearchDetailedOpts = {}
 ): Promise<VecSearchDetailedResult> {
+  const det = await searchVecDetailedInner(db, query, model, limit, opts);
+  const healthFaults = healthFaultsFor(db);
+  return healthFaults > 0 ? { ...det, healthFaults } : det;       // absent when 0: a healthy vault's result is unchanged
+}
+
+async function searchVecDetailedInner(
+  db: Database,
+  query: string,
+  model: string,
+  limit: number,
+  opts: VecSearchDetailedOpts
+): Promise<VecSearchDetailedResult> {
   const empty: VecSearchDetailedResult = { results: [], degraded: false, scannedFragments: 0, excludedDocsSeen: 0, vectorFaults: 0 };
   const tableExists = db.prepare(`SELECT name FROM sqlite_master WHERE type='table' AND name='vectors_vec'`).get();
   if (!tableExists) return empty;
 
+  const filtered = effectiveFilter(vecFilterOf(opts)) || !!opts.observationsOnly || (opts.excludeCollections?.length ?? 0) > 0;
+  const lateEmpty = (): VecSearchDetailedResult => filtered
+    ? { ...empty, degraded: true, degradedReason: "deadline", rounds: 0 }
+    : empty;
+
   const embedResult = await getEmbedding(query, model, true, opts.deadline);
-  if (!embedResult) return empty;
-  if (opts.deadline !== undefined && isExpired(opts.deadline)) return empty;
+  if (!embedResult) return opts.deadline !== undefined && isExpired(opts.deadline) ? lateEmpty() : empty;
+  if (opts.deadline !== undefined && isExpired(opts.deadline)) return lateEmpty();
 
   return searchVecDetailedWithVector(
     db,

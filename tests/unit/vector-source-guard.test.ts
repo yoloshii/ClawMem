@@ -18,7 +18,13 @@ function files(dir: string): string[] {
 }
 /** file → the exact constructions it may hold, each with why it holds no outside data. */
 const ALLOWED: Record<string, Record<string, string>> = {
-  "store.ts": { "new Float32Array(dim)": "prewarmVectors: an all-zero query of the table's dimension, never stored" },
+  "store.ts": {
+    "new Float32Array(dim)": "prewarmVectors: an all-zero query of the table's dimension, never stored",
+    // vecSelfCheck's fixed 2-d points and query, in a throwaway :memory: table — constants, no outside data.
+    // (the form is recorded up to its first ")", as the scan below cuts it)
+    "new Float32Array([Math.cos(angle)": "vecSelfCheck: a fixed unit point of the in-memory self-check table",
+    "new Float32Array([1, 0])": "vecSelfCheck: the fixed query of the in-memory self-check",
+  },
   "graph-traversal.ts": { "new Float32Array(0)": "an empty array = no usable vector (affinity 0)" },
 };
 

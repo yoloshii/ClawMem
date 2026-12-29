@@ -152,6 +152,11 @@ builders operate on — so archiving documents legitimately lowers the total.
 - Diagnose: `clawmem rerank-health` (add `--json` for the raw coverage / max-score / min-margin numbers). A healthy reranker shows coverage N/N, max score ≥ 0.05, and a minimum per-pair margin ≥ 0.25; a degenerate one shows a near-zero max score or ~0 margins.
 - Fix: re-deploy a working reranker — zerank-2 as the **Q8_0 GGUF that carries its score head** or the bf16 **seq-cls sidecar** (both in [inference services](guides/inference-services.md#zerank-2-reranker-the-q8_0-gguf-or-the-bf16-sidecar)), or the default `qwen3-reranker-0.6B` — and confirm `CLAWMEM_RERANK_URL` points at it. Re-run `clawmem rerank-health`; it should exit 0. For a remote reranker, schedule `clawmem-rerank-health.timer` ([systemd services](guides/systemd-services.md#reranker-health-check-scheduled)) so a future silent reversion pages you.
 
+**Filtered vector results marked `degraded: vec-capability` (v0.46.0)**
+- Symptom: a scoped or filtered vector search reports `degradedReason: "vec-capability"` (MCP adds a note that the sqlite-vec build failed the filtered-search check), and stderr shows once per process: `filtered vector search falls back to the unfiltered scan and can return fewer results than asked (degraded: vec-capability)`.
+- Cause: the loaded sqlite-vec build is not one the exact filtered search was verified on (ClawMem accepts the builds its `package.json` range names), or it failed the start-up self-check. Usually a different build is being loaded: a global install, a package override, or a stale `node_modules`. The marker says the verified path did not run, not that the result is short: every filtered search carries it on such a build, including ones whose results are complete.
+- Fix: reinstall ClawMem so its own sqlite-vec build loads — a global install: `npm install -g clawmem` (or `bun add -g clawmem`); a clone: `bun install --frozen-lockfile` — then restart every ClawMem process. Unfiltered searches are unaffected either way.
+
 **Vector search returns weak or irrelevant results even though embeddings exist**
 - BM25/keyword search works and `doctor` shows vectors present + consistent, but `vsearch`/`find_similar` (and the vector half of `query`) return loosely-related results, or "the same few docs regardless of query." This is an embedding-**quality** problem, not a ClawMem index problem: the model is producing poorly-discriminating vectors. Two common causes, both server-side:
   - **Pooling misconfiguration** — serving a last-token model (Qwen3-Embedding family) without `--pooling last`, or without L2 normalization. Mean-pooling a last-token model gives usable self-retrieval but collapsed semantic separation (paraphrases score ~0.5 instead of ~0.85).
@@ -162,10 +167,23 @@ builders operate on — so archiving documents legitimately lowers the total.
   1e-6 to 1e6, or a blob of the wrong size CAN give no distance, or a distance that is no distance (not every one does),
   and before v0.43.7 such a one could sort first in every vector search. Searches now skip and count a hit whose RETURNED distance is unusable (an
   MCP reply lists the leg as `vector-fault`); they do not read the stored vector, so one the extension cannot compute
-  with can still return an ordinary distance and be ranked (a stored `[1e38, 0]` against `[1, 0]` returns distance 1, score 0, no fault). `clawmem doctor` reports "Stored vectors: N bad among M examined of T" from a bounded sample;
+  with can still return an ordinary distance and be ranked (a stored `[1e38, 0]` against `[1, 0]` returns distance 1, score 0, no fault). Worse, a stored vector with NO computable distance (zero, NaN or infinite elements) can make a search miss nearer vectors of its 1,024-vector chunk: the search returns farther ones instead, and the unusable one is never returned, so nothing is counted or marked (measured on both admitted sqlite-vec builds: in a two-chunk table, one stored first in the earlier chunk hid that whole chunk, while one stored first in the later chunk came back as an ordinary fault; elsewhere, which vectors it hides depends on the values around it). Only `--full` rules this out. `clawmem doctor` reports "Stored vectors: N bad among M examined of T" from a bounded sample;
   `clawmem doctor --full` examines every vector; `clawmem repair vectors --run` removes them and schedules their
   documents to be embedded again ([CLI reference](reference/cli.md#vector-repair-v0437)). A sample of 0 bad is not a
   statement about the whole vault.
+- **Every vector search is marked `degraded`, with no `vectorFaults` count (v0.46.0).** The reason is `vector-fault`; a
+  reply with a single `degradedReason` field keeps another reason the leg has. The vault's recorded
+  stored-vector health verdict counts bad vectors (stderr says once: "N stored vector(s) cannot be scored and can hide
+  others from vector search"). Run `clawmem repair vectors --run`: it removes them and records a fresh verdict; then
+  `clawmem embed`. The marking stays until a full scan records 0 bad. "stored-vector health not checked yet" and
+  "automatic attempts used (3 of 3)" are not faults: run `clawmem doctor --full` to record a verdict
+  ([CLI reference](reference/cli.md#stored-vector-health-verdict-v0460)). `repair vectors --run` exits by its repair
+  phases: when it could not record the fresh verdict (`--json`: `healthVerdict.recorded: false`), the old verdict stays
+  and searches stay marked — run `clawmem doctor --full`.
+- **Before restoring or replacing a vault's files**, stop every ClawMem process that has it open — the watcher (its
+  background health check stops with its systemd unit), every MCP server, `clawmem serve`, running hooks — and, for a
+  watcher started by hand, the `clawmem doctor --vectors` check it left running. See the
+  [upgrading guide](guides/upgrading.md#v0460-exact-filtered-vector-search-and-the-stored-vector-health-verdict).
 - **`clawmem embed` stops with a refused vector (v0.43.7).** An embedding reply that is not a vector of finite numbers
   of a usable length (`VecPoisonError`), or a reply of the wrong shape — no `data`, an item without `embedding`, a
   repeated index, a short count (`EmbedEnvelopeError`) — stops the run with exit 1, naming the batch index. Nothing

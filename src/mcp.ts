@@ -7,6 +7,8 @@
  * Documents are accessible via clawmem:// URIs.
  */
 
+import { refreshVectorHealth, cachedVectorHealth, vectorHealthNote } from "./vector-health-verdict.ts";
+import { carryRefusedMark, isRefusedQuery, markRefusedQuery } from "./vector-fault-provenance.ts";
 import { refuseLeadingMark, stripLeadingMarks } from "./text-policy.ts";
 import { parseCollectionList } from "./selector.ts";
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -29,6 +31,7 @@ import {
   type SearchResult,
   type CausalEdgeRecord,
   type EvolutionEntry,
+  type VecDegradedReason,
 } from "./store.ts";
 import { isRefusedEmbedResponse } from "./vector-guard.ts";
 import { capCausalWire } from "./causal-reader.ts";
@@ -148,44 +151,65 @@ function resolveExcludedCollections(includeInternal: boolean | undefined, collec
   return INTERNAL_COLLECTIONS;
 }
 
-type DegradedLeg = { leg: string; reason: "excluded-dominant" | "cap-truncation" | "vector-fault"; vectorFaults?: number };
+type DegradedLeg = { leg: string; reason: VecDegradedReason; vectorFaults?: number };
 
-// Only excluded-dominant carries the includeInternal advice — cap-truncation must stay
-// truthful when the shortfall is dedup-driven (T5-M2). `vector-fault` (v0.43.7, 82.2 D4) has its
-// own line: stored vectors whose distance was not usable were skipped, or the query vector was refused.
-function degradedGuidanceText(legs: DegradedLeg[]): string {
-  const notes: string[] = [];
-  if (legs.some(l => l.reason === "excluded-dominant")) notes.push("Note: nearest-neighbor region dominated by excluded internal docs — pass includeInternal:true or refine the query.");
-  else if (legs.some(l => l.reason === "cap-truncation")) notes.push("Note: vector results truncated at the scan cap.");
-  if (legs.some(l => l.reason === "vector-fault")) notes.push("Note: vector search was degraded by a malformed vector (a stored vector that could not be scored was skipped, or the embedding endpoint returned a malformed query vector) — run `clawmem doctor`.");
-  return notes.join("\n");
+// One truthful line per reason present. Only excluded-dominant carries the
+// includeInternal advice — cap-truncation must stay truthful when the shortfall is
+// dedup-driven. Those two are no longer produced; their text is unchanged. `vector-fault`
+// (v0.43.7) has its own line: stored vectors whose distance was not usable were skipped, or
+// the query vector was refused.
+function degradedGuidanceText(legs: DegradedLeg[], store?: Store): string {
+  const has = (reason: VecDegradedReason) => legs.some(l => l.reason === reason);
+  // `vector-fault` has two sources. A search that MET unusable rows (or a refused query vector) keeps the
+  // released line; a vault whose recorded health verdict counts bad stored vectors gets its own line, so a reply marked
+  // only by the verdict does not claim that a vector was skipped or that the endpoint misbehaved.
+  const health = store ? cachedVectorHealth(store.db) : null;
+  const storedBad = health?.kind === "bad" ? health.bad : 0;
+  const faultLegs = legs.filter(l => l.reason === "vector-fault");
+  // A count-less entry is a refused query vector's when it carries that mark (vector-fault-provenance.ts); otherwise, on
+  // a vault with a bad verdict, it is the verdict's mark.
+  const met = faultLegs.some(l => (l.vectorFaults ?? 0) > 0 || isRefusedQuery(l)) || (storedBad === 0 && faultLegs.length > 0);
+  const lines: string[] = [];
+  if (has("excluded-dominant")) lines.push("Note: nearest-neighbor region dominated by excluded internal docs — pass includeInternal:true or refine the query.");
+  else if (has("cap-truncation")) lines.push("Note: vector results truncated at the scan cap.");
+  if (has("deadline")) lines.push("Note: a vector search ran out of its time budget — its results are the ones found in time.");
+  if (has("round-cap")) lines.push("Note: a filtered vector search reached its round limit before finding the requested count — narrow the filter or ask for fewer results.");
+  if (has("vec-capability")) lines.push("Note: this sqlite-vec build failed the filtered-search check, so filtered vector results come from the unfiltered scan and can be incomplete.");
+  if (storedBad > 0 && faultLegs.length > 0) lines.push(`Note: ${storedBad} stored vector(s) in this vault cannot be scored (recorded by its stored-vector health check) and can hide other documents from vector search — run \`clawmem repair vectors --run\`.`);
+  if (met) lines.push("Note: vector search was degraded by a malformed vector (a stored vector that could not be scored was skipped, or the embedding endpoint returned a malformed query vector) — run `clawmem doctor`.");
+  return lines.join("\n");
 }
 
 /** What a detailed vector search says about itself, as far as a reply reports it. */
-type VecLegDetail = { degraded: boolean; degradedReason?: DegradedLeg["reason"]; vectorFaults: number };
+type VecLegDetail = { degraded: boolean; degradedReason?: DegradedLeg["reason"]; vectorFaults: number; healthFaults?: number };
 
 /**
  * The degraded entries of ONE vector leg (v0.43.7, 82.2 D4): the older reason stays as it
  * is, and stored vectors the scan skipped as unusable are an entry of their own, with the count.
+ * A vault whose recorded health verdict counts bad stored vectors (`healthFaults`, internal) gets the
+ * `vector-fault` entry too, WITHOUT a count when the scan itself met none — `vectorFaults` counts only rows it met.
  */
 export function vectorLegEntries(leg: string, det: VecLegDetail): DegradedLeg[] {
   const entries: DegradedLeg[] = [];
   if (det.degraded && det.degradedReason && det.degradedReason !== "vector-fault") entries.push({ leg, reason: det.degradedReason });
   if (det.vectorFaults > 0) entries.push({ leg, reason: "vector-fault", vectorFaults: det.vectorFaults });
+  else if ((det.healthFaults ?? 0) > 0) entries.push({ leg, reason: "vector-fault" });
   return entries;
 }
 
 /** The entry of a leg whose QUERY vector the embedding endpoint answered with a malformed vector. */
-const refusedLegEntry = (leg: string): DegradedLeg => ({ leg, reason: "vector-fault" });
+const refusedLegEntry = (leg: string): DegradedLeg => markRefusedQuery<DegradedLeg>({ leg, reason: "vector-fault" });
 
 /**
- * The degraded fields of a SINGLE-leg reply (it has one reason field, no list): the first — older — reason stays in
- * the field, and the count of skipped stored vectors is carried beside it.
+ * The degraded fields of a SINGLE-leg reply (it has one reason field, no list): the first reason that is not
+ * `vector-fault` stays in the field — whichever leg it came from — else `vector-fault`; the count of skipped stored
+ * vectors is carried beside it.
  */
 export function flatDegraded(entries: DegradedLeg[]): { degraded?: true; degradedReason?: DegradedLeg["reason"]; vectorFaults?: number } {
   if (entries.length === 0) return {};
   const faults = entries.reduce((most, entry) => Math.max(most, entry.vectorFaults ?? 0), 0);
-  return { degraded: true, degradedReason: entries[0]!.reason, ...(faults > 0 ? { vectorFaults: faults } : {}) };
+  const reason = (entries.find(entry => entry.reason !== "vector-fault") ?? entries[0]!).reason;
+  return { degraded: true, degradedReason: reason, ...(faults > 0 ? { vectorFaults: faults } : {}) };
 }
 
 /** The explicit error of a route that promises a cosine ranking (MCP `vsearch`, `find_similar`). */
@@ -250,7 +274,14 @@ export function buildMcpServer(): { server: McpServer; store: Store; closeAllSto
   // Vault store cache: prevents connection churn, closed on shutdown
   const vaultStoreCache = new Map<string, Store>();
 
+  // A tool handler takes its store at the start of its request — outside any vector leg — so that is
+  // where the stored-vector health verdict is re-read when another connection committed (PRAGMA data_version).
   function getStore(vault?: string): Store {
+    const s = storeOf(vault);
+    refreshVectorHealth(s.db);
+    return s;
+  }
+  function storeOf(vault?: string): Store {
     if (!vault) return store;
     refuseLeadingMark(vault, "vault");                               // 82.3 D7: an identifier — refused, never stripped
     const cached = vaultStoreCache.get(vault);
@@ -394,7 +425,7 @@ This is the recommended entry point for ALL memory queries.`,
           };
         });
         const causalDegradedFields = flatDegraded(causalDegraded);
-        const degradedNote = causalDegraded.length > 0 ? `\n${degradedGuidanceText(causalDegraded)}` : "";
+        const degradedNote = causalDegraded.length > 0 ? `\n${degradedGuidanceText(causalDegraded, store)}` : "";
         return {
           content: [{ type: "text", text: `[routed: causal, intent: ${intent.intent}] ${formatSearchSummary(items.map(i => ({ ...i, file: i.path, compositeScore: i.score, context: null })), query)}${degradedNote}` }],
           structuredContent: { mode: effectiveMode, intent, results: items, ...causalDegradedFields },
@@ -435,7 +466,7 @@ This is the recommended entry point for ALL memory queries.`,
           score: Math.round(r.compositeScore * 100) / 100,
           snippet: (r.body || "").substring(0, 150), content_type: r.contentType,
         }));
-        const degradedNote = degradedLegs.length > 0 ? `\n${degradedGuidanceText(degradedLegs)}` : "";
+        const degradedNote = degradedLegs.length > 0 ? `\n${degradedGuidanceText(degradedLegs, store)}` : "";
         return {
           content: [{ type: "text", text: `[routed: complex, ${clauses.length} clauses] ${formatSearchSummary(items.map(i => ({ ...i, file: i.path, compositeScore: i.score, context: null })), query)}${degradedNote}` }],
           structuredContent: { mode: effectiveMode, clauses: clauses.length, results: items, ...(degradedLegs.length > 0 ? { degraded: true, degradedLegs } : {}) },
@@ -497,7 +528,7 @@ This is the recommended entry point for ALL memory queries.`,
         ? rankRawPrimary(enriched, query).slice(0, lim)
         : applyCompositeScoring(enriched, query).slice(0, lim);
       const modeDegraded = flatDegraded(singleLegDegraded);
-      const modeDegradedNote = singleLegDegraded.length > 0 ? `\n${degradedGuidanceText(singleLegDegraded)}` : "";
+      const modeDegradedNote = singleLegDegraded.length > 0 ? `\n${degradedGuidanceText(singleLegDegraded, store)}` : "";
       if (compact) {
         const items = scored.map(r => ({
           docid: `#${r.docid}`, path: r.displayPath, title: r.title,
@@ -697,7 +728,7 @@ This is the recommended entry point for ALL memory queries.`,
       const results = det.results;
       const vsEntries = vectorLegEntries("vsearch", det);
       const vsDegraded = flatDegraded(vsEntries);
-      const vsDegradedNote = vsEntries.length > 0 ? `\n${degradedGuidanceText(vsEntries)}` : "";
+      const vsDegradedNote = vsEntries.length > 0 ? `\n${degradedGuidanceText(vsEntries, store)}` : "";
 
       const coFn = (path: string) => store.getCoActivated(path);
       const enriched = enrichResults(store, results, query);
@@ -825,7 +856,10 @@ This is the recommended entry point for ALL memory queries.`,
       // Lists contributed by the original query — these get the 2× RRF weight.
       const numOriginalLists = rankedLists.length;
 
-      // Typed expansions — route by type: lex → FTS, vec/hyde → vector.
+      // Typed expansions — route by type: lex → FTS, vec/hyde → vector. A vector-leg text already
+      // embedded this call (the original query or an earlier expansion) is not embedded again:
+      // each filtered leg costs a full E pass, and a repeat only re-adds the same list.
+      const embeddedTexts = new Set<string>(hasVectors ? [query.trim()] : []);
       let expansionIdx = 0;
       for (const eq of expanded) {
         if (eq.type === 'lex') {
@@ -834,7 +868,8 @@ This is the recommended entry point for ALL memory queries.`,
             for (const r of ftsResults) docidMap.set(r.filepath, r.docid);
             rankedLists.push(ftsResults.map(r => ({ file: r.filepath, displayPath: r.displayPath, title: r.title, body: r.body || "", score: r.score })));
           }
-        } else if (hasVectors) {
+        } else if (hasVectors && !embeddedTexts.has(eq.query.trim())) {
+          embeddedTexts.add(eq.query.trim());
           const det = await vectorLeg(`vector:expansion${expansionIdx}`, () => store.searchVecDetailed(eq.query, DEFAULT_EMBED_MODEL, 20, { collections, dateRange, excludeCollections: excl }));
           if (det && det.results.length > 0) {
             for (const r of det.results) docidMap.set(r.filepath, r.docid);
@@ -1002,7 +1037,7 @@ This is the recommended entry point for ALL memory queries.`,
 
       // Multi-leg degraded aggregation (T5-M1): route marker = any(leg), per-leg reasons retained.
       const queryDegraded = degradedLegs.length > 0 ? { degraded: true as const, degradedLegs } : {};
-      const queryDegradedNote = degradedLegs.length > 0 ? `\n${degradedGuidanceText(degradedLegs)}` : "";
+      const queryDegradedNote = degradedLegs.length > 0 ? `\n${degradedGuidanceText(degradedLegs, store)}` : "";
 
       if (compact) {
         const items = scored.map(r => ({
@@ -1523,7 +1558,7 @@ This is the recommended entry point for ALL memory queries.`,
         .slice(0, limit || 5);
       const fsEntries = vectorLegEntries("find_similar", det);
       const fsDegraded = flatDegraded(fsEntries);
-      const fsDegradedNote = fsEntries.length > 0 ? `\n${degradedGuidanceText(fsEntries)}` : "";
+      const fsDegradedNote = fsEntries.length > 0 ? `\n${degradedGuidanceText(fsEntries, store)}` : "";
 
       const items: SearchResultItem[] = similar.map(r => {
         const { line, snippet } = extractSnippet(r.body || "", title, 200);
@@ -2170,19 +2205,20 @@ This is the recommended entry point for ALL memory queries.`,
         };
       });
 
-      // v0.43.7 (82.2 D4): this tool reported no degradation before, and still reports none of the older
-      // reasons. A vector fault is reported: without it a refused query vector would read as a full answer.
-      const intentFaults: DegradedLeg[] = pipelineDegraded.filter(d => d.reason === "vector-fault");
+      // The pipeline's vector-leg degradation reaches this surface too (v0.43.7 reported only vector
+      // faults here — without them a refused query vector would read as a full answer).
+      const intentDegradedLegs: DegradedLeg[] = pipelineDegraded.map(d => carryRefusedMark(d, d.vectorFaults === undefined ? { leg: d.leg, reason: d.reason } : { leg: d.leg, reason: d.reason, vectorFaults: d.vectorFaults }));
+      const intentDegradedNote = intentDegradedLegs.length > 0 ? `\n${degradedGuidanceText(intentDegradedLegs, store)}` : "";
       return {
         content: [{
           type: "text",
-          text: `Intent: ${intent.intent} (${Math.round(intent.confidence * 100)}% confidence)\n\n${formatSearchSummary(results, query)}${intentFaults.length > 0 ? `\n${degradedGuidanceText(intentFaults)}` : ""}`,
+          text: `Intent: ${intent.intent} (${Math.round(intent.confidence * 100)}% confidence)\n\n${formatSearchSummary(results, query)}${intentDegradedNote}`,
         }],
         structuredContent: {
           intent: intent.intent,
           confidence: intent.confidence,
           results,
-          ...(intentFaults.length > 0 ? { degraded: true as const, degradedLegs: intentFaults } : {}),
+          ...(intentDegradedLegs.length > 0 ? { degraded: true as const, degradedLegs: intentDegradedLegs } : {}),
         },
       };
     }
@@ -2247,7 +2283,7 @@ This is the recommended entry point for ALL memory queries.`,
             baseEligibility: { allowCollections: clause.collections, excludeCollections: clauseExcl },
             whyObservationLane: true,
           });
-          for (const d of graphDegraded) degradedLegs.push({ leg: `clause${clauseIdx}:graph:${d.leg.replace(/^causal:/, "")}`, reason: d.reason, ...(d.vectorFaults ? { vectorFaults: d.vectorFaults } : {}) });
+          for (const d of graphDegraded) degradedLegs.push(carryRefusedMark(d, { leg: `clause${clauseIdx}:graph:${d.leg.replace(/^causal:/, "")}`, reason: d.reason, ...(d.vectorFaults ? { vectorFaults: d.vectorFaults } : {}) }));
           // One-hop associations survive clause merging and reach the final items (T6-F10).
           for (const [fp, assoc] of graphAssociations) {
             const existing = planAssociations.get(fp) ?? [];
@@ -2290,7 +2326,7 @@ This is the recommended entry point for ALL memory queries.`,
 
       const planSummary = clauseDetails.map(c => `  ${c.type}(p${c.priority}): "${c.query}" → ${c.resultCount} results`).join("\n");
       const planDegraded = degradedLegs.length > 0 ? { degraded: true as const, degradedLegs } : {};
-      const planDegradedNote = degradedLegs.length > 0 ? `\n${degradedGuidanceText(degradedLegs)}` : "";
+      const planDegradedNote = degradedLegs.length > 0 ? `\n${degradedGuidanceText(degradedLegs, store)}` : "";
 
       if (compact) {
         const items = scored.map(r => {
@@ -3179,6 +3215,9 @@ export async function startMcpServer(): Promise<void> {
 
   const transport = new StdioServerTransport();
   await server.connect(transport);
+  // A long-lived process says once when its vault has no stored-vector health verdict (not a fault).
+  const healthNote = vectorHealthNote(cachedVectorHealth(store.db));
+  if (healthNote) console.error(`clawmem: ${healthNote}`);
 
   // ---------------------------------------------------------------------------
   // Shutdown wiring + Workers

@@ -69,6 +69,7 @@ import { aggregateReplicatedRunDirs, writeReplicatedArtifacts, type ReplicatedAg
 import { HookGoldFileError } from "./eval/hook-gold.ts";
 import { indexCollection, parseDocument, hashContent, pathWithin, watchTargets, frontmatterGuardStatus } from "./indexer.ts";
 import { BomLeadingIdentifierError, refuseLeadingMark, startsWithMark, stripLeadingMarks } from "./text-policy.ts";
+import { parseCollectionList } from "./selector.ts";
 import { BomLeadingTextError } from "./sqlite-guard.ts";
 import type { Store as StoreType } from "./store.ts";
 import type { ConversationChunk } from "./normalize.ts";
@@ -1387,6 +1388,15 @@ async function cmdList(args: string[]) {
   console.log(`\n${rows.length} document${rows.length !== 1 ? "s" : ""} shown.`);
 }
 
+/** `--collection a,b` → ["a", "b"] (trimmed, empties dropped); absent → undefined (unscoped). */
+/** `--collection a,b` → the names, split by the ONE collection splitter (a name that starts with a byte-order mark is
+ *  refused: exit 2, as on every identifier); empty → no scope. */
+function parseCollectionOption(value: string | undefined): string[] | undefined {
+  if (!value) return undefined;
+  const list = parseCollectionList(value);
+  return list.length > 0 ? list : undefined;
+}
+
 async function cmdSearch(args: string[]) {
   const { values, positionals } = parseArgs({
     args,
@@ -1444,10 +1454,12 @@ async function cmdVsearch(args: string[]) {
   const s = getStore();
   const limit = parseInt(values.num!, 10);
   const minScore = parseFloat(values["min-score"]!);
+  const collections = parseCollectionOption(values.collection);
 
   // v0.43.7 (BACKLOG 82.2, D4): `vsearch` promises a cosine ranking. A refused query vector is an explicit error —
   // never lexical scores under a cosine label; stored vectors the scan skipped are counted and reported.
-  const leg = await cliVectorLeg(s, query, limit * 2);
+  // --collection reaches the vector leg; a degraded filtered leg is reported.
+  const leg = await cliVectorLeg(s, query, limit * 2, collections);
   if (leg.refused) {
     await disposeDefaultLlamaCpp();
     die(VECTOR_SEARCH_UNAVAILABLE);
@@ -1494,9 +1506,11 @@ async function cmdQuery(args: string[]) {
   const s = getStore();
   const limit = parseInt(values.num!, 10);
   const minScore = parseFloat(values["min-score"]!);
+  // --collection scopes EVERY leg (BM25 and vector, original and expansions).
+  const collections = parseCollectionOption(values.collection);
 
   // Step 1: BM25 for strong signal check
-  const ftsResults = s.searchFTS(query, 20);
+  const ftsResults = s.searchFTS(query, 20, undefined, collections);
   const strongSignal = ftsBypassEnabled() && hasStrongFtsSignal(ftsResults);
 
   // Step 2: Query expansion (skip if strong BM25 signal). expandQuery now returns
@@ -1523,7 +1537,7 @@ async function cmdQuery(args: string[]) {
   // v0.43.7 (BACKLOG 82.2, D4): each vector leg embeds its own text. A leg whose query vector was refused is
   // dropped alone; the other legs and the lexical results answer, and the command says what happened.
   const vectorLegs: CliVectorLeg[] = [];
-  const originalLeg = await cliVectorLeg(s, query, 20);
+  const originalLeg = await cliVectorLeg(s, query, 20, collections);
   vectorLegs.push(originalLeg);
   const vecResults = originalLeg.results;
   allRanked.push({ results: vecResults.map(toRanked), weight: 2 });
@@ -1532,11 +1546,11 @@ async function cmdQuery(args: string[]) {
   // Expanded queries (weight 1x): lex → FTS, vec/hyde → vector
   for (const eq of expandedQueries) {
     if (eq.type === "lex") {
-      const r = s.searchFTS(eq.query, 20);
+      const r = s.searchFTS(eq.query, 20, undefined, collections);
       allRanked.push({ results: r.map(toRanked), weight: 1 });
       candidateResults.push(...r);
     } else {
-      const expandedLeg = await cliVectorLeg(s, eq.query, 20);
+      const expandedLeg = await cliVectorLeg(s, eq.query, 20, collections);
       vectorLegs.push(expandedLeg);
       const r = expandedLeg.results;
       allRanked.push({ results: r.map(toRanked), weight: 1 });
@@ -2584,6 +2598,12 @@ async function cmdServe(args: string[]) {
   // startServer logs what this configuration leaves open (--no-token, Host check off, Windows file checks).
   startServer(s, port, host, token ? { token } : { noToken: true });
   console.log(`ClawMem HTTP server listening on http://${host}:${port}`);
+  {
+    // Once at start, when the vault has no stored-vector health verdict (not a fault).
+    const { cachedVectorHealth, vectorHealthNote } = await import("./vector-health-verdict.ts");
+    const note = vectorHealthNote(cachedVectorHealth(s.db));
+    if (note) console.log(note);
+  }
   console.log(token
     ? `Token: ${token.source === "env" ? "CLAWMEM_API_TOKEN" : token.path} (send it as Authorization: Bearer <token>; \`clawmem serve-token\` prints it)`
     : `${c.yellow}Token: none (--no-token)${c.reset}`);
@@ -3728,6 +3748,16 @@ async function cmdWatch() {
   stopWorker = await startStopWorkerForWatch(s);
   console.log(`${c.dim}[watch] stop-pipeline worker started (every 60s)${c.reset}`);
 
+  // The one-time stored-vector health check. The watcher only SPAWNS the supervisor (detached; its
+  // own entry file, no SQLite) and never waits: the supervisor runs the check as its child and kills it at the limit.
+  // The check itself scans only a vault with no verdict, at most 3 attempts.
+  await startVectorHealthCheck(s.dbPath);
+  {
+    const { cachedVectorHealth, vectorHealthNote } = await import("./vector-health-verdict.ts");
+    const note = vectorHealthNote(cachedVectorHealth(s.db));
+    if (note) console.log(`${c.dim}[watch] ${note}${note.startsWith("stored-vector health not checked") ? " — checking it in the background" : ""}${c.reset}`);
+  }
+
   // Periodic WAL checkpoint: the watcher holds a long-lived DB connection which
   // prevents SQLite auto-checkpoint from shrinking the WAL file. Without this,
   // the WAL grows unbounded (observed 77MB+), slowing every concurrent DB access
@@ -3994,8 +4024,49 @@ async function doctorLlmContext(): Promise<void> {
   }
 }
 
+/** Spawn the automatic stored-vector health check, through its supervisor, detached. Returns at once. */
+async function startVectorHealthCheck(dbPath: string): Promise<void> {
+  try {
+    const { spawnVectorHealthCheck } = await import("./vector-health-supervisor.ts");
+    spawnVectorHealthCheck(dbPath);
+  } catch (e) {
+    console.log(`${c.yellow}!${c.reset} [watch] the stored-vector health check could not start (${(e as Error).message})`);
+  }
+}
+
+/** `clawmem doctor --vectors --full --record [--auto] [--vault-path P]` — the stored-vector producer alone. */
+async function cmdDoctorVectors(args: string[]): Promise<void> {
+  const at = args.indexOf("--vault-path");
+  const vaultPath = at >= 0 ? args[at + 1] : getDefaultDbPathForCli();
+  if (!vaultPath) { console.error("doctor --vectors: --vault-path needs a path"); process.exitCode = 2; return; }
+  if (!args.includes("--full") || !args.includes("--record")) {
+    console.error("doctor --vectors: needs --full --record (the stored-vector producer)");
+    process.exitCode = 2;
+    return;
+  }
+  const auto = args.includes("--auto");
+  const { recordVectorHealth } = await import("./vector-health-producer.ts");
+  const outcome = await recordVectorHealth(vaultPath, auto ? "auto" : "doctor");
+  if (outcome.status === "recorded") {
+    const v = outcome.verdict;
+    const passes = outcome.passMs ? ` (keys pass ${(outcome.passMs.keys / 1000).toFixed(1)} s, orphan pass ${(outcome.passMs.orphans / 1000).toFixed(1)} s)` : "";
+    console.log(`[vector-health] ${vaultPath}: verdict recorded (generation ${v.generation}) — ${v.bad} bad among ${v.examined} examined${passes}`);
+  } else if (outcome.status === "skipped") {
+    // Automatic: a vault with a verdict, or one another producer is scanning, is silent (exit 0).
+    if (!auto || (outcome.reason !== "verdict-exists" && outcome.reason !== "busy")) console.log(`[vector-health] ${vaultPath}: not scanned (${outcome.reason})`);
+  } else {
+    console.error(`[vector-health] ${vaultPath}: no verdict recorded — ${outcome.error}`);
+    process.exitCode = 1;
+  }
+}
+
+function getDefaultDbPathForCli(): string {
+  return getStore().dbPath;
+}
+
 async function cmdDoctor(args: string[] = []) {
-  // 82.2 (D5): `--full` examines every stored vector instead of a sample.
+  if (args.includes("--vectors")) return cmdDoctorVectors(args);
+  // `--full` examines every stored vector instead of a sample, and RECORDS the verdict.
   const doctorFull = args.includes("--full");
   console.log(`${c.bold}ClawMem Doctor${c.reset}\n`);
   let issues = 0;
@@ -4243,23 +4314,25 @@ async function cmdDoctor(args: string[] = []) {
   // examine" — never a finding, never a reason to delete.
   try {
     const s = getStore();
-    const { scanVectorHealth, describeVectorScan, damagedCanaryBaselines } = await import("./vector-health.ts");
+    const { damagedCanaryBaselines } = await import("./vector-health.ts");
     for (const d of damagedCanaryBaselines(s)) {
       console.log(`${c.red}✗${c.reset} Canary baseline: damaged (profile ${d.profileKey}: ${d.reason}) — an embed run stops at it. Run 'clawmem embed --force --recalibrate-canary' against a healthy embedding server.`);
       issues++;
       process.exitCode = 1;
     }
-    const reader = createStore(s.dbPath, { readonly: true });
-    try {
-      const said = describeVectorScan(scanVectorHealth(reader.db, { full: doctorFull }));
-      console.log(`${said.ok ? `${c.green}✓` : `${c.red}✗`}${c.reset} Stored vectors: ${said.lines[0]}`);
-      for (const line of said.lines.slice(1)) console.log(`   ${c.dim}${line}${c.reset}`);
-      if (!said.ok) {
-        issues++;
-        process.exitCode = 1;
-      }
-    } finally {
-      reader.close();
+    // `--full` is a producer — its verdict is recorded in the vault; a verdict NOT recorded is counted.
+    const { doctorStoredVectors } = await import("./vector-health-doctor.ts");
+    const said = await doctorStoredVectors(s.dbPath, doctorFull);
+    console.log(`${said.clean ? `${c.green}✓` : `${c.red}✗`}${c.reset} Stored vectors: ${said.lines[0]}`);
+    for (const line of said.lines.slice(1)) console.log(`   ${c.dim}${line}${c.reset}`);
+    if (said.verdict?.recorded) {
+      console.log(`   ${c.dim}verdict recorded (generation ${said.verdict.generation}): vector search is ${said.verdict.bad > 0 ? "marked vector-fault until a full scan finds none" : "unmarked"}${c.reset}`);
+    } else if (said.verdict) {
+      console.log(`${c.red}✗${c.reset} Stored-vector verdict: NOT recorded (${said.verdict.error}) — the vault keeps its previous verdict`);
+    }
+    if (said.problem) {
+      issues++;
+      process.exitCode = 1;
     }
   } catch (err) {
     console.log(`${c.red}✗${c.reset} Stored vectors: could not examine (${(err as Error).message}) — nothing is known about them, and this is not a reason to delete any`);
@@ -6420,8 +6493,23 @@ async function cmdRepairVectors(args: string[]) {
       store.close();
     }
   }
-  if (values.json) console.log(JSON.stringify({ vault: v.name, ...report }));
-  else printVectorRepair(v.name, report, limit);
+  // After a run, a fresh full scan is recorded as the vault's verdict (a failure keeps the row as it was).
+  let healthVerdict: { recorded: boolean; bad?: number; error?: string } | undefined;
+  if (values.run) {
+    const { recordVectorHealth } = await import("./vector-health-producer.ts");
+    const outcome = await recordVectorHealth(v.path, "repair");
+    healthVerdict = outcome.status === "recorded" ? { recorded: true, bad: outcome.verdict.bad }
+      : { recorded: false, error: outcome.status === "failed" ? outcome.error : outcome.reason };
+  }
+  if (values.json) console.log(JSON.stringify({ vault: v.name, ...report, ...(healthVerdict ? { healthVerdict } : {}) }));
+  else {
+    printVectorRepair(v.name, report, limit);
+    if (healthVerdict) {
+      console.log(healthVerdict.recorded
+        ? `Stored-vector health verdict recorded: ${healthVerdict.bad} bad${healthVerdict.bad! > 0 ? " — vector search stays marked vector-fault" : ""}.`
+        : `${c.yellow}Stored-vector health verdict NOT recorded: ${healthVerdict.error}.${c.reset}`);
+    }
+  }
   process.exitCode = report.exit;
 }
 

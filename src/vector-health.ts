@@ -13,6 +13,7 @@
  * delete.
  */
 import type { Database } from "bun:sqlite";
+import { deadlineAfter, duration, elapsed, evidenceMs, isExpired, monoNow, type MonoInstant } from "./clock.ts";
 import { assertLeaseHeld, getVecTableDim, type LeaseGuard, type Store } from "./store.ts";
 import { storedVector, usableSelfDistance, VecPoisonError } from "./vector-guard.ts";
 import { validSimilarityWeight } from "./relation-weight.ts";
@@ -178,6 +179,151 @@ export function scanVectorHealth(db: Database, opts: VectorScanOptions = {}): Ve
     }
     return report;
   });
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The automatic check's scan: paged, each page its own short read transaction
+// ---------------------------------------------------------------------------------------------------------------
+
+/** The scan stopped before it covered every stored vector: nothing it saw may be published. */
+export class VectorHealthScanAborted extends Error {}
+
+/** The orphan pass pages the vector table's OWN keys (its rowid shadow table; `id` is the TEXT primary key). */
+export const ORPHAN_KEY_FIRST_PAGE_SQL = `SELECT id FROM main.vectors_vec_rowids ORDER BY id LIMIT ?`;
+export const ORPHAN_KEY_PAGE_SQL = `SELECT id FROM main.vectors_vec_rowids WHERE id > ? ORDER BY id LIMIT ?`;
+
+export const AUTO_SCAN_PAUSE_MS = 25;
+export const AUTO_SCAN_CAP_MS = 20 * 60_000;
+
+export interface PagedScanOptions {
+  pageSize?: number;
+  /** Pause between pages, so writers and the WAL checkpoint get the database (default 25 ms). */
+  pauseMs?: number;
+  /** The wall-time cap, checked between pages (default 20 minutes). */
+  capMs?: number;
+  /** The monotonic clock (a seam for tests). */
+  now?: () => MonoInstant;
+  listCap?: number;
+  /** A seam for tests: called between pages, outside any transaction. */
+  betweenPages?: (pass: "keys" | "orphans", page: number) => void | Promise<void>;
+  /** A seam for tests: called inside each page's transaction, after its identity check. */
+  insidePage?: (pass: "keys" | "orphans", page: number) => void;
+}
+export interface PagedScanResult {
+  report: VectorScanReport;
+  /** `PRAGMA main.schema_version` when the scan started: the table incarnation every page was checked against. */
+  schemaVersion: number;
+  /** The wall time of each pass (the keys of content_vectors; the orphan pass), pauses included. */
+  passMs?: { keys: number; orphans: number };
+  dimensions: number | null;
+}
+
+export function schemaVersion(db: Database): number {
+  return (db.prepare(`PRAGMA main.schema_version`).get() as { schema_version: number }).schema_version;
+}
+
+/**
+ * Every stored vector, examined by point read, in pages of at most `pageSize` keys, each page its own read transaction
+ * (the WAL can reset between pages). Two passes: (i) the keys of `content_vectors`; (ii) ORPHANS — the vector table's
+ * own keys that have no metadata row. The dimension and the schema version are captured first and checked inside
+ * every page: any change (an `embed --force` that re-created the table) aborts the scan. Paging is sound because no
+ * writer of this version can store a vector that is not usable between two pages.
+ */
+export async function scanVectorHealthPaged(db: Database, opts: PagedScanOptions = {}): Promise<PagedScanResult> {
+  const pageSize = Math.max(1, opts.pageSize ?? PAGE);
+  const pauseMs = Math.max(0, opts.pauseMs ?? AUTO_SCAN_PAUSE_MS);
+  const capMs = opts.capMs ?? AUTO_SCAN_CAP_MS;
+  const now = opts.now ?? monoNow;
+  const listCap = opts.listCap ?? LIST_CAP;
+  const capAt = deadlineAfter(now(), duration(capMs));
+  const scanStart = monoNow();
+  if (db.inTransaction) throw new Error("the paged scan runs its own transactions: call it outside one");
+  const report: VectorScanReport = {
+    table: false, full: true, metadataRows: 0, vectorRows: 0, examined: 0, bad: 0, byKind: noKinds(), missing: 0,
+    orphans: 0, findings: [],
+  };
+  const page = <T>(fn: () => T): T => {
+    db.exec("BEGIN");
+    try {
+      return fn();
+    } finally {
+      try { db.exec("ROLLBACK"); } catch { /* the transaction is already over */ }
+    }
+  };
+  const first = page(() => ({ dimensions: getVecTableDim(db), version: schemaVersion(db), metadataRows: count(db, "content_vectors") }));
+  report.metadataRows = first.metadataRows;
+  if (first.dimensions === null) return { report, schemaVersion: first.version, dimensions: null };
+  const dimensions = first.dimensions;
+  report.table = true;
+  report.vectorRows = page(() => count(db, "vectors_vec"));
+
+  const same = () => {
+    if (schemaVersion(db) !== first.version || getVecTableDim(db) !== dimensions) {
+      throw new VectorHealthScanAborted("the vector table changed during the scan (re-created, or a new dimension)");
+    }
+  };
+  const look = (hashSeq: string, orphan: boolean) => {
+    report.examined++;
+    const health = examineStoredVector(db, hashSeq, dimensions);
+    if (health.state === "absent") { if (!orphan) report.missing++; return; }
+    if (health.state === "healthy") return;
+    report.bad++;
+    report.byKind[health.kind]++;
+    if (report.findings.length < listCap) report.findings.push({ hashSeq, kind: health.kind, orphan });
+  };
+  const between = async (pass: "keys" | "orphans", n: number) => {
+    await opts.betweenPages?.(pass, n);
+    if (isExpired(capAt, now())) throw new VectorHealthScanAborted(`the scan reached its wall-time cap of ${Math.round(capMs / 60_000)} min`);
+    if (pauseMs > 0) await Bun.sleep(pauseMs);
+  };
+
+  // (i) The keys of `content_vectors`, in key order.
+  let after: Key = { hash: "", seq: -1 };
+  for (let n = 1; ; n++) {
+    const keys = page(() => {
+      same();
+      opts.insidePage?.("keys", n);
+      const keys = keyPage(db, after, pageSize);
+      for (const key of keys) look(keyText(key), false);
+      return keys;
+    });
+    if (keys.length === 0) break;
+    after = keys[keys.length - 1]!;
+    if (keys.length < pageSize) break;
+    await between("keys", n);
+  }
+
+  const keysDone = monoNow();
+  // (ii) Orphans: every key of the vector table, its metadata row looked up within the same page.
+  const has = db.prepare(`SELECT 1 FROM content_vectors WHERE hash = ? AND seq = ?`);
+  let last: string | null = null;
+  for (let n = 1; ; n++) {
+    await between("orphans", n);
+    const ids = page(() => {
+      same();
+      opts.insidePage?.("orphans", n);
+      const ids = (last === null
+        ? db.prepare(ORPHAN_KEY_FIRST_PAGE_SQL).all(pageSize)
+        : db.prepare(ORPHAN_KEY_PAGE_SQL).all(last, pageSize)) as { id: string | null }[];
+      for (const { id } of ids) {
+        if (id === null) continue;
+        const { hash, seq } = splitKey(id);
+        if (seq !== null && has.get(hash, seq)) continue;
+        report.orphans = (report.orphans ?? 0) + 1;
+        look(id, true);
+      }
+      return ids;
+    });
+    if (ids.length === 0) break;
+    const tail = ids[ids.length - 1]!.id;
+    if (tail === null) break;
+    last = tail;
+    if (ids.length < pageSize) break;
+  }
+  // A last page that ran past the cap does not count either: a verdict is published only from a scan inside its cap.
+  if (isExpired(capAt, now())) throw new VectorHealthScanAborted(`the scan reached its wall-time cap of ${Math.round(capMs / 60_000)} min`);
+  const passMs = { keys: Math.round(evidenceMs(elapsed(scanStart, keysDone))), orphans: Math.round(evidenceMs(elapsed(keysDone))) };
+  return { report, schemaVersion: first.version, dimensions, passMs };
 }
 
 function randomStart(): string {

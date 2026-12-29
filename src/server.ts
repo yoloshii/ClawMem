@@ -13,11 +13,12 @@
  * it is not authority against a same-user process, which can read it.
  */
 
+import { refreshVectorHealth, cachedVectorHealth, vectorHealthNote } from "./vector-health-verdict.ts";
 import { BomLeadingIdentifierError, refuseLeadingMark, stripLeadingMarks } from "./text-policy.ts";
 import { parseCollectionList } from "./selector.ts";
 import type { Server } from "bun";
 import { isoNow, toDate, epochNow, epochAfter, duration } from "./clock.ts";
-import type { Store, SearchResult, TimelineResult } from "./store.ts";
+import type { Store, SearchResult, TimelineResult, VecDegradedReason } from "./store.ts";
 import { enrichResults } from "./search-utils.ts";
 import { applyCompositeScoring, hasRecencyIntent, type EnrichedResult } from "./memory.ts";
 import { applyMMRDiversity } from "./mmr.ts";
@@ -143,7 +144,7 @@ function handleStats(_req: Request, _url: URL, store: Store): Response {
 
 // --- Unified Search ---
 
-type RestDegradedLeg = { leg: string; reason: "vector-fault"; vectorFaults?: number };
+type RestDegradedLeg = { leg: string; reason: VecDegradedReason; vectorFaults?: number };
 
 /**
  * The one vector leg of `POST /search` and `POST /retrieve` (v0.43.7, BACKLOG 82.2 D4 — rows `hybrid` and
@@ -155,23 +156,26 @@ type RestDegradedLeg = { leg: string; reason: "vector-fault"; vectorFaults?: num
  *  - a dimension / model / schema error: rethrown, as before;
  *  - anything else (the endpoint is down): no vector results and nothing to report, as before.
  */
-async function restVectorLeg(store: Store, query: string, limit: number, collections?: string[]): Promise<{ results: SearchResult[]; answered: boolean; degraded?: RestDegradedLeg }> {
+async function restVectorLeg(store: Store, query: string, limit: number, collections?: string[]): Promise<{ results: SearchResult[]; answered: boolean; degraded: RestDegradedLeg[] }> {
   try {
     const found = await store.searchVecWithFaults(query, DEFAULT_EMBED_MODEL, limit, undefined, collections);
-    return found.vectorFaults > 0
-      ? { results: found.results, answered: true, degraded: { leg: "vector", reason: "vector-fault", vectorFaults: found.vectorFaults } }
-      : { results: found.results, answered: true };
+    // A filtered leg's own reason (deadline, round-cap, vec-capability) is an entry; stored vectors the
+    // scan skipped are an entry of their own, with the count — as the MCP and causal surfaces list them.
+    const degraded: RestDegradedLeg[] = [];
+    if (found.degradedReason && found.degradedReason !== "vector-fault") degraded.push({ leg: "vector", reason: found.degradedReason });
+    if (found.vectorFaults > 0) degraded.push({ leg: "vector", reason: "vector-fault", vectorFaults: found.vectorFaults });
+    else if ((found.healthFaults ?? 0) > 0) degraded.push({ leg: "vector", reason: "vector-fault" });   // the recorded verdict
+    return { results: found.results, answered: true, degraded };
   } catch (e) {
-    if (isRefusedEmbedResponse(e)) return { results: [], answered: false, degraded: { leg: "vector", reason: "vector-fault" } };
+    if (isRefusedEmbedResponse(e)) return { results: [], answered: false, degraded: [{ leg: "vector", reason: "vector-fault" }] };
     rethrowIfFatalVectorError(e);
-    return { results: [], answered: false };
+    return { results: [], answered: false, degraded: [] };
   }
 }
 
 /** The degraded fields of a REST search reply: present only when something was degraded. */
-function restDegraded(...legs: (RestDegradedLeg | undefined)[]): { degraded?: true; degradedLegs?: RestDegradedLeg[] } {
-  const listed = legs.filter((leg): leg is RestDegradedLeg => leg !== undefined);
-  return listed.length > 0 ? { degraded: true, degradedLegs: listed } : {};
+function restDegraded(...legs: RestDegradedLeg[]): { degraded?: true; degradedLegs?: RestDegradedLeg[] } {
+  return legs.length > 0 ? { degraded: true, degradedLegs: legs } : {};
 }
 
 async function handleSearch(req: Request, _url: URL, store: Store): Promise<Response> {
@@ -194,7 +198,7 @@ async function handleSearch(req: Request, _url: URL, store: Store): Promise<Resp
   const collections = body.collection ? parseCollectionList(body.collection) : undefined;   // 82.3 D7: a marked name is refused (400)
 
   let results: SearchResult[];
-  let vectorDegraded: RestDegradedLeg | undefined;
+  let vectorDegraded: RestDegradedLeg[] = [];
 
   if (mode === "keyword" || (mode === "auto" && query.split(/\s+/).length <= 3)) {
     results = store.searchFTS(query, limit * 2, undefined, collections);
@@ -230,7 +234,7 @@ async function handleSearch(req: Request, _url: URL, store: Store): Promise<Resp
       query,
       mode,
       count: final.length,
-      ...restDegraded(vectorDegraded),
+      ...restDegraded(...vectorDegraded),
       results: final.map(r => ({
         docid: r.docid,
         path: r.displayPath,
@@ -246,7 +250,7 @@ async function handleSearch(req: Request, _url: URL, store: Store): Promise<Resp
     query,
     mode,
     count: final.length,
-    ...restDegraded(vectorDegraded),
+    ...restDegraded(...vectorDegraded),
     results: final.map(r => ({
       docid: r.docid,
       path: r.displayPath,
@@ -708,7 +712,7 @@ async function handleRetrieve(req: Request, _url: URL, store: Store): Promise<Re
   const collections = body.collection ? parseCollectionList(body.collection) : undefined;   // 82.3 D7: a marked name is refused (400)
 
   let results: SearchResult[];
-  let vectorDegraded: RestDegradedLeg | undefined;
+  let vectorDegraded: RestDegradedLeg[] = [];
   let causalDegraded: RestDegradedLeg[] = [];
 
   if (mode === "timeline") {
@@ -737,9 +741,8 @@ async function handleRetrieve(req: Request, _url: URL, store: Store): Promise<Re
     });
     results = causal.results;
     // v0.43.7 (82.2 D4): the causal pipeline no longer rethrows a refused query vector — the reply says so.
-    // Only vector faults are reported here: REST reported none of the pipeline's older reasons, and still does not.
-    causalDegraded = causal.degraded.filter(d => d.reason === "vector-fault")
-      .map(d => ({ leg: d.leg, reason: "vector-fault" as const, ...(d.vectorFaults ? { vectorFaults: d.vectorFaults } : {}) }));
+    // The pipeline's other vector-leg reasons reach REST as well, in the same list.
+    causalDegraded = causal.degraded.map(d => ({ leg: d.leg, reason: d.reason, ...(d.vectorFaults ? { vectorFaults: d.vectorFaults } : {}) }));
   } else if (mode === "keyword") {
     results = store.searchFTS(query, limit * 2, undefined, collections);
   } else if (mode === "semantic") {
@@ -767,7 +770,7 @@ async function handleRetrieve(req: Request, _url: URL, store: Store): Promise<Re
 
   if (compact) {
     return jsonResponse({
-      query, mode, count: final.length, ...restDegraded(vectorDegraded, ...causalDegraded),
+      query, mode, count: final.length, ...restDegraded(...vectorDegraded, ...causalDegraded),
       results: final.map(r => ({
         docid: r.docid, path: r.displayPath, title: r.title,
         score: Math.round(r.compositeScore * 1000) / 1000,
@@ -778,7 +781,7 @@ async function handleRetrieve(req: Request, _url: URL, store: Store): Promise<Re
   }
 
   return jsonResponse({
-    query, mode, count: final.length, ...restDegraded(vectorDegraded, ...causalDegraded),
+    query, mode, count: final.length, ...restDegraded(...vectorDegraded, ...causalDegraded),
     results: final.map(r => ({
       docid: r.docid, path: r.displayPath, title: r.title,
       score: Math.round(r.compositeScore * 1000) / 1000,
@@ -928,6 +931,9 @@ async function route(req: Request, store: Store, token: string | null): Promise<
   }
 
   try {
+    // The start of a request, outside any vector leg: re-read the stored-vector health verdict when
+    // another connection committed since the last read.
+    refreshVectorHealth(store.db);
     return await handler(req, url, store);
   } catch (err: any) {
     // 82.3 D7: an identifier or a selector that starts with a byte-order mark is USER INPUT, not a server fault.

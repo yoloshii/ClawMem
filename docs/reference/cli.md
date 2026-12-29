@@ -98,9 +98,21 @@ Adds a post-import LLM fact extraction pass. After `indexCollection` commits the
 
 ```bash
 clawmem search <query>          # BM25 search
-clawmem search <query> --vec    # Vector search
-clawmem search <query> --hybrid # BM25 + vector (default)
+clawmem vsearch <query>         # Vector search
+clawmem query <query>           # BM25 + vector with query expansion, RRF fusion and reranking
 ```
+
+All three take `-n N` (results, default 10), `-c, --collection <name>[,<name>…]`, `--min-score X` and `--json`.
+
+**`--json` when a vector leg is degraded (v0.43.7; more reasons since v0.46.0).** `vsearch --json` and `query --json`
+print a bare array of results. When a vector leg was degraded they print an object instead:
+`{ "degraded": true, "degradedReason": "…", "vectorFaults": N, "results": [ … ] }`. `degradedReason` is a filtered
+leg's own reason (`round-cap` or `vec-capability`; see [MCP tools](mcp-tools.md)) when one has one, else
+`vector-fault`: a leg skipped stored vectors whose distance was not usable, a query vector the embedding endpoint
+answered malformed was refused, or (v0.46.0) the vault's [stored-vector health verdict](#stored-vector-health-verdict-v0460)
+counts bad vectors. `vectorFaults` appears only when a leg skipped stored vectors (the largest count any leg met).
+Warnings go to stderr; stdout carries only the JSON. `vsearch` given a refused query vector exits 1 with an error;
+`query` keeps its other legs and says so on stderr. `search` has no vector leg.
 
 ## Bootstrap
 
@@ -244,7 +256,7 @@ v0.43.2](../internals/entity-resolution.md#repairing-links-made-before-v0432).
 
 ```bash
 clawmem doctor                                # "Stored vectors: 0 bad among N examined of M" — a sample of at most 2000 keys
-clawmem doctor --full                         # Examines every stored vector, and finds vector rows that have no metadata row
+clawmem doctor --full                         # Examines every stored vector, finds vector rows that have no metadata row, and records the verdict (v0.46.0)
 clawmem repair vectors                        # Dry run: what would be removed and reset (nothing written)
 clawmem repair vectors --vault <name> --json  # One vault, as one JSON object
 clawmem repair vectors --run                  # Remove the vectors that are not usable; their documents are embedded again
@@ -261,8 +273,10 @@ with no fault). The doctor's sample and this command inspect the stored vectors;
 
 `clawmem doctor` examines a bounded sample, starting at a different key on each run, and says so: "among N examined
 of M" is never a statement about the whole vault. `--full` examines every key and reports vector rows that have no
-metadata row (`orphan`). It reads through one read transaction on a read-only handle, so its report describes one
-state of the database; while a `--full` scan runs, the write-ahead log cannot be checkpointed past that state. When
+metadata row (`orphan`). It reads through one read transaction, so its report describes one state of the database;
+while a `--full` scan runs, the write-ahead log cannot be checkpointed past that state. Since v0.46.0 `--full` also
+records its result as the vault's stored-vector health verdict (below): it WRITES one row to the vault. The sampled
+`clawmem doctor` writes nothing. When
 the doctor cannot examine the vectors (an error of the extension or of the vector table's schema) it says "could
 not examine": that is never a finding and never a reason to delete. The doctor also reports a stored canary
 baseline that is damaged (`Canary baseline: damaged`); `clawmem embed --force --recalibrate-canary` replaces it.
@@ -316,6 +330,61 @@ It calls no model and changes no document text. It works in batches, each its ow
 history that `memory_evolution_status` shows stays.
 
 Exit 0: nothing to do, or done. Exit 1: something to do (dry run), or a refused or stopped run. Exit 2: usage.
+
+## Stored-vector health verdict (v0.46.0)
+
+A stored vector whose cosine distance cannot be computed (a zero vector, or one with a NaN or infinite element) can
+make a vector search miss nearer vectors stored next to it, and nothing in the search's result shows it (see
+[troubleshooting](../troubleshooting.md)). A search cannot see this; a full scan of the stored vectors can. Its result
+is recorded IN the vault (one row of `vault_flags`, flag `vector-health`) as the vault's **verdict**: how many stored
+vectors are not usable, of how many examined, when, by which ClawMem and sqlite-vec.
+
+While a vault's verdict counts bad vectors, EVERY vector search of that vault, on every surface, is marked
+`degraded` (MCP, REST, CLI `--json`; the hook trace says `storedVectorHealth: "bad"`), even when the search itself met
+none of them. A reply that lists its legs gets a `vector-fault` entry; a reply with one `degradedReason` field says
+`vector-fault` unless the leg has another reason (such as `vec-capability`), which it then keeps. `vectorFaults` still counts only the rows
+a search met, so it is absent then. Each process writes once on stderr: "N stored vector(s) cannot be scored and can hide others from vector search;
+run `clawmem repair vectors --run`". The marking stays until a full scan records 0 bad — re-embedding alone does not
+clear it, on purpose (a false warning costs one `doctor --full`; a false clean hides missed documents).
+
+Who records a verdict:
+
+- **The watcher, once.** At start, `clawmem watch` spawns a supervisor (detached) that runs
+  `clawmem doctor --vectors --full --record --auto --vault-path <its vault>` and returns at once. The check scans only a
+  vault that has NO verdict yet, in short read transactions of 1,000 keys with a 25 ms pause between them (the
+  write-ahead log can reset between pages), and stops at 20 minutes without a verdict; the supervisor kills it at
+  21 minutes even when it is stuck. Each attempt is counted BEFORE its scan starts, and every way an attempt ends
+  without a verdict counts — an error, a kill, a watcher restart or `systemctl stop` during the scan. After 3 such
+  attempts the watcher no longer tries; `clawmem doctor --full` records one.
+- **`clawmem doctor --full`** always scans (one read transaction) and records.
+- **`clawmem repair vectors --run`** records a fresh full scan after its repair; `--json` adds
+  `healthVerdict: { recorded, bad?, error? }`. Its exit status follows the repair phases only: when the verdict could
+  not be recorded (`recorded: false`; the text output says so too), the previous verdict stays — and with it the
+  marking — until `clawmem doctor --full` records one.
+
+A failed `doctor --full` or repair scan leaves the recorded row as it was. Producers take an OS file lock on a small
+SQLite file beside the vault, `<vault>.vector-health.lock` (created once; do not delete it while ClawMem runs): the
+watcher's check skips a vault whose lock is held; `doctor --full` and `repair` wait up to 60 s, then say the verdict
+was NOT recorded. A verdict is published only when the vault's vector table and file are the ones it scanned.
+
+What a process says when there is no verdict (long-lived processes only — watcher, MCP server, `clawmem serve` — once
+at start; hooks and CLI commands say nothing; nothing is marked):
+
+- `stored-vector health not checked yet` — the watcher checks it in the background.
+- `stored-vector health: no verdict; automatic attempts used (3 of 3) — run \`clawmem doctor --full\`` — the
+  automatic check will not run again for this vault. (The third attempt may still be running when this is shown, and
+  can still record a verdict.)
+
+Named vaults: the watcher checks the vault it serves. For another vault, record a verdict with
+`clawmem doctor --vectors --full --record --vault-path <path>` or `clawmem repair vectors --run --vault <name>`.
+
+**Before replacing a vault's files** (a restore from backup, copying another vault over it): stop EVERY ClawMem
+process that has it open first — the watcher (its health check is in the same systemd unit, so stopping the unit ends
+it), every MCP server (one per Claude Code session), `clawmem serve`, and running hooks. SQLite does not support
+replacing a database file under open connections. The verdict's publication also refuses when the vault path names
+another file than the one it scanned, but that check cannot close every race. A watcher started by hand outside
+systemd is not part of a unit: its health check runs on after it; the supervisor still ends the check at its limit,
+unless the supervisor itself was killed, in which case end the `doctor --vectors` process by hand.
 
 ## Byte-order marks: doctor checks and refusals (v0.43.7)
 
@@ -485,7 +554,7 @@ The session ID is resolved from `--session-id <id>`, then `CLAUDE_SESSION_ID`, t
 | `CLAWMEM_RERANK_DEGENERACY_GATE` | `on` | **v0.38.0.** Discard non-discriminating deep-profile rerank score sets; `off` only for eval control arms |
 | `CLAWMEM_RERANK_LANE_WEIGHT` | `1.5` | **v0.38.0.** Rank-fusion weight of an applied rerank lane; `0` = RRF-only counterfactual |
 | `CLAWMEM_RERANK_PROVIDER_ID` | — | **v0.38.0.** Declared reranker identity refinement; remote rerank caching requires an attested identity (`clawmem rerank-health`) |
-| `CLAWMEM_SURFACING_TRACE` | — | **v0.38.0.** `=1`: persist per-stage surfacing traces to `surfacing_diagnostics` (diagnostic; adds post-payload latency) |
+| `CLAWMEM_SURFACING_TRACE` | — | **v0.38.0.** `=1`: persist per-stage surfacing traces to `surfacing_diagnostics` (diagnostic; adds post-payload latency). v0.46.0: a vector leg's trace entry carries `storedVectorHealth: "bad"` when the vault's stored-vector health verdict counts bad vectors; its `path` is unchanged |
 | `CLAWMEM_VAULTS` | — | JSON map of vault name to SQLite path |
 | `CLAWMEM_API_TOKEN` | — | The REST token (32+ characters); unset or empty → the generated token file `serve-token` in the config directory |
 | `CLAWMEM_ALLOWED_HOSTS` | — | Extra `Host` names `serve` accepts (comma-separated, no ports) |

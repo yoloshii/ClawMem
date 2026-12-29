@@ -55,6 +55,7 @@
     },
     "src/store.ts": {
       "searchVecWithFaults": ["store-internal"],
+      "searchVecDetailed": ["store-internal"],
       "searchVecDetailedWithVector": ["store-internal"],
       "searchVecMatch": ["store-internal"]
     },

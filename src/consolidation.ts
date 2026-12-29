@@ -1898,10 +1898,10 @@ export function computeSurprisalScores(
 
   for (const doc of docs) {
     try {
-      // Get this doc's embedding from vectors_vec
+      // Get this doc's embedding from vectors_vec (vec0 returns it as a BLOB, a Uint8Array; storedVector decodes it)
       const vecRow = store.db.prepare(
         `SELECT embedding FROM vectors_vec WHERE hash_seq = ?`
-      ).get(doc.hash_seq) as { embedding: Float32Array | number[] } | null;
+      ).get(doc.hash_seq) as { embedding: Uint8Array } | null;
 
       if (!vecRow?.embedding) continue;
       // v0.43.7 (82.2 D4): the seed is a STORED vector — decoded and validated before it is used as a query (a

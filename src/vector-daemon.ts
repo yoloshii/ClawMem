@@ -28,7 +28,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import type { Socket } from "bun";
-import { searchVecMatch, hydrateVecResults, projectVecResults, screenVecHits, HydratedBodyOversizedError, VecReadModelMismatchError, type Store, type SearchResult, type ProjectedVecResult, type VecHit, type VecScan } from "./store.ts";
+import { searchVecMatch, hydrateVecResults, projectVecResults, screenVecHits, effectiveFilter, HydratedBodyOversizedError, VecReadModelMismatchError, type Store, type SearchResult, type ProjectedVecResult, type VecHit, type VecScan } from "./store.ts";
 import { VecPoisonError, EmbedEnvelopeError, isRefusedEmbedResponse, type VecPoisonReason, type VectorSource } from "./vector-guard.ts";
 import { monoNow, deadlineAfter, duration, isExpired, remainingForTimeout, wireBudget, deadlineTimer, elapsed, evidenceMs, type MonoDeadline, type MonoInstant } from "./clock.ts";
 import { HYDRATED_PROTOCOL, HYDRATED_MAX_RESULTS, HYDRATED_MAX_ENTRY_BYTES, HYDRATED_MAX_FRAME_BYTES, HYDRATED_MAX_SOURCE_BODY_BYTES, HYDRATED_SNIPPET_LENS, HYDRATED_RERANK_TEXT_LEN, HYDRATED_GATE_TEXT_LEN, DEADLINE_PROTOCOL, MAX_LEG_BUDGET_MS, VECTOR_FAULT_PROTOCOL } from "./vector-protocol.ts";
@@ -138,8 +138,22 @@ type VecResp =
  * that misbehaved): the surfacing trace records it with terminal kind `abandonment`.
  * `vector-fault` (82.2 D4): the embedding endpoint answered the QUERY with a vector that must not be
  * used (`VecPoisonError` / `EmbedEnvelopeError`) — in the daemon (a typed `vec_poison` frame) or in
- * the in-process path. The leg is lexical only. */
-export type VecExecStatus = "ok" | "busy" | "error" | "absent" | "model_mismatch" | "oversized" | "skew" | "deadline" | "vector-fault";
+ * the in-process path. The leg is lexical only.
+ * `unsupported-filter`: the call carried an effective filter, which the daemon does not serve. */
+export type VecExecStatus = "ok" | "busy" | "error" | "absent" | "model_mismatch" | "oversized" | "skew" | "deadline" | "vector-fault" | "unsupported-filter";
+
+/**
+ * The daemon path is UNFILTERED. Both wrappers throw this before any IPC when the call
+ * carries an effective filter (a non-empty `collections`, a truthy `collectionId`, or a `dateRange`):
+ * the daemon's global MATCH would starve a small collection, so filtered vector search runs
+ * in-process through the exact core (searchVecWithFaults / searchVecDetailed). No caller sends one today.
+ */
+export class VecFilterNotSupportedError extends Error {
+  constructor() {
+    super("the vector daemon serves unfiltered searches only; run filtered vector search in-process (searchVecWithFaults / searchVecDetailed)");
+    this.name = "VecFilterNotSupportedError";
+  }
+}
 
 /** Which response protocol actually served an `ok` leg (run-identity input, t84 CR-5/t85):
  * "hydrated-v1" = daemon-side projection; "raw-hit" = raw VecHit list + client-side hydration (a
@@ -543,6 +557,13 @@ export async function startVectorDaemon(
       respond(socket, { error: "bad_request" });
       return;
     }
+    // No filtered daemon path. A request carrying an effective filter is refused with a
+    // typed error before any scan — this build's wrappers never send one, and an older client's
+    // filtered request fails closed (its FTS fallback) instead of being served a starved global scan.
+    if (effectiveFilter({ collectionId: req.collectionId, collections: req.collections, dateRange: req.dateRange })) {
+      respond(socket, { error: "unsupported-filter" });
+      return;
+    }
     // Deadline-before-scan: drop an already-expired request without scanning (the pile-up guard).
     if (advisoryDeadline !== undefined && isExpired(advisoryDeadline)) {
       respond(socket, { error: "expired" });
@@ -672,6 +693,7 @@ type DaemonOutcome =
   | { status: "skew"; missing: string } // O1 §4: the answer lacks a protocol the request REQUIRES — no deadline-rel-v1 attestation (pre-O1 watcher), or raw hits to a hydrated request (codex migration r2 #1) → FTS + health warning naming it
   | { status: "deadline" } // codex migration r1 S1: the CLIENT's own deadline ended the leg (timer, pre-connect expiry, sub-ms remainder, parse-boundary check) → FTS; traced as abandonment
   | { status: "absent" }  // daemon not running → hook uses the in-process path
+  | { status: "unsupported-filter" } // the daemon refused a filtered request (its path is unfiltered) → FTS, traced
   | { status: "model_mismatch"; storedModels: string[]; activeModel: string }; // typed → hook warns once
 
 /**
@@ -735,6 +757,7 @@ export async function daemonVecMatch(dbPath: string, req: VecReq, deadline: Mono
       resp.error === "busy" || resp.error === "expired" ? { status: "busy" }
         : resp.error === "read_model_mismatch" ? { status: "model_mismatch", storedModels: resp.storedModels ?? [], activeModel: resp.activeModel ?? "" }
         : resp.error === "oversized" ? { status: "oversized" }
+        : resp.error === "unsupported-filter" ? { status: "unsupported-filter" }
         : { status: "error" };
 
     // Incremental YIELDING decode (t86 CR-3 / t87 F2 / t88): one bounded line (≤ lineCap, enforced
@@ -1021,6 +1044,8 @@ export async function searchVecBounded(
    * with raw hits the client hydrates (the raw-hit path). */
   hydration?: { presentationQuery: string; intent?: string },
 ): Promise<(SearchResult | ProjectedVecResult)[]> {
+  // No filtered daemon path — refuse before any IPC.
+  if (effectiveFilter({ collectionId, collections, dateRange })) throw new VecFilterNotSupportedError();
   const startedAt = monoNow();
   // The leg's authoritative deadline: the caller's, else the IPC default from now (O1 §2).
   const legDeadline = deadline ?? deadlineAfter(startedAt, duration(DEFAULT_IPC_TIMEOUT_MS));
@@ -1065,7 +1090,7 @@ export async function searchVecBounded(
     case "vector-fault":
       // 82.2 D4: the same typed error the in-process path throws, so the caller's route row applies to both.
       throw outcome.error;
-    default: // "busy" | "error" | "oversized" | "skew" | "deadline" → let the caller's FTS fallback take over
+    default: // "busy" | "error" | "oversized" | "skew" | "deadline" | "unsupported-filter" → let the caller's FTS fallback take over
       results = [];
       break;
   }
@@ -1103,6 +1128,8 @@ export async function searchVecDaemonRequired(
   /** Hydrated-v1 request inputs (t87 F4) — see searchVecBounded. */
   hydration?: { presentationQuery: string; intent?: string },
 ): Promise<(SearchResult | ProjectedVecResult)[]> {
+  // No filtered daemon path — refuse before any IPC.
+  if (effectiveFilter({ collectionId, collections, dateRange })) throw new VecFilterNotSupportedError();
   const startedAt = monoNow();
   // The leg's authoritative deadline: the caller's, else the IPC default from now (O1 §2).
   const legDeadline = deadline ?? deadlineAfter(startedAt, duration(DEFAULT_IPC_TIMEOUT_MS));

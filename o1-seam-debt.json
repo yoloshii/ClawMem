@@ -1,23 +1,6 @@
 {
-  "generated": "2026-11-20T18:33:30.564Z",
+  "generated": "2026-10-09T19:12:44.158Z",
   "note": "O1 brand debt (constructions + marked erasures) and the pre-existing diagnostics baseline (multiset, control-flow-contextual). One entry per debt marker (bijection). --write is retire-only. Activation requires ZERO entries.",
   "entries": [],
-  "knownDiagnostics": [
-    {
-      "file": "src/conversation-synthesis.ts",
-      "code": 2322,
-      "message": "Type '({ targetTitle: string; relationType: string; weight: number; } | null)[]' is not assignable to type 'ExtractedFactLink[]'.   Type '{ targetTitle: string; relationType: string; weight: number; } | null' is not assignable to type 'ExtractedFactLink'.     Type 'null' is not assignable to type 'ExtractedFactLink'.",
-      "scope": "normalizeExtractedFact",
-      "context": "",
-      "fingerprint": "45958b98"
-    },
-    {
-      "file": "src/conversation-synthesis.ts",
-      "code": 2677,
-      "message": "A type predicate's type must be assignable to its parameter's type.   Type 'ExtractedFactLink' is not assignable to type '{ targetTitle: string; relationType: string; weight: number; }'.     Types of property 'weight' are incompatible.       Type 'number | undefined' is not assignable to type 'number'.         Type 'undefined' is not assignable to type 'number'.",
-      "scope": "normalizeExtractedFact",
-      "context": "",
-      "fingerprint": "45958b98"
-    }
-  ]
+  "knownDiagnostics": []
 }

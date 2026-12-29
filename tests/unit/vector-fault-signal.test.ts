@@ -8,7 +8,8 @@
  */
 import { describe, it, expect, afterEach } from "bun:test";
 import {
-  createStore, hydrateVecResults, projectVecResults, screenVecHits, searchVecDetailedWithVector, searchVecMatch, type Store,
+  createStore, hydrateVecResults, projectVecResults, resetVecCapabilityForTests, screenVecHits, searchVecDetailedWithVector, searchVecMatch,
+  type Store,
 } from "../../src/store.ts";
 import { setDefaultLlamaCpp } from "../../src/llm.ts";
 import { hashContent } from "../../src/indexer.ts";
@@ -121,7 +122,7 @@ describe("searchVecDetailedWithVector — faults in the detailed result", () => 
     expect(result.degradedReason).toBe("vector-fault");
   });
 
-  it("the count is sticky across the rounds of an exclusion escalation", () => {
+  it("an exclusion-only leg that met a fault in round 1 finds the rest exactly and keeps the count", () => {
     const store = createStore(":memory:");
     store.ensureVecTable(2);
     seed(store, "bad", [1e-40, 0], { raw: true });
@@ -130,7 +131,31 @@ describe("searchVecDetailedWithVector — faults in the detailed result", () => 
     const result = searchVecDetailedWithVector(store.db, query, 1, { excludeCollections: ["hidden"] });
     expect(result.results.map(r => r.title)).toEqual(["wanted"]);
     expect(result.vectorFaults).toBe(1);
-    expect(result.excludedDocsSeen).toBe(6);
+    expect(result.degradedReason).toBe("vector-fault");
+    // An underfilled round 1 continues in E over the exclusion's eligible set (no ×3 escalation), so the
+    // excluded documents counted are round 1's: its 3 rows were the fault and two hidden ones.
+    expect(result.excludedDocsSeen).toBe(2);
+  });
+
+  it("the count is sticky across the rounds of an exclusion escalation (the capability fallback's path)", () => {
+    // The ×3 escalation runs where E does not: on a sqlite-vec build that fails the capability gate.
+    process.env.CLAWMEM_TEST_VEC_SELFCHECK_FAIL = "1";
+    resetVecCapabilityForTests();
+    try {
+      const store = createStore(":memory:");
+      store.ensureVecTable(2);
+      seed(store, "bad", [1e-40, 0], { raw: true });
+      for (let i = 0; i < 6; i++) seed(store, `hidden${i}`, [1, 0.001 * (i + 1)], { raw: true, collection: "hidden" });
+      seed(store, "wanted", [1, 0.5], { raw: true });
+      const result = searchVecDetailedWithVector(store.db, query, 1, { excludeCollections: ["hidden"] });
+      expect(result.results.map(r => r.title)).toEqual(["wanted"]);
+      expect(result.vectorFaults).toBe(1);
+      expect(result.excludedDocsSeen).toBe(6);
+      expect(result.degradedReason).toBe("vec-capability");   // the fallback's own reason holds the slot; the count rides beside it
+    } finally {
+      delete process.env.CLAWMEM_TEST_VEC_SELFCHECK_FAIL;
+      resetVecCapabilityForTests();
+    }
   });
 
   it("a refill stops at the cap", () => {

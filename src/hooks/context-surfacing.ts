@@ -6,6 +6,7 @@
  * the most relevant notes as additional context for Claude.
  */
 
+import { cachedVectorHealth, healthFaultsFor } from "../vector-health-verdict.ts";
 import type { Store, SearchResult } from "../store.ts";
 import { notLegacyArtifactSql } from "../compaction-state.ts";
 import { DEFAULT_EMBED_MODEL, DEFAULT_QUERY_MODEL, DEFAULT_RERANK_MODEL, warnOnceOnVectorModelMismatch, extractSnippet, resolveStore, rerankTextHash, isProjectedVecResult } from "../store.ts";
@@ -633,9 +634,15 @@ export async function contextSurfacing(
   // v0.43.7 (82.2 D4): an ok leg also records how many stored vectors the scan skipped as unusable (the field is
   // absent when the count is zero, so a healthy trace is unchanged).
   type VectorLegEntry = NonNullable<NonNullable<typeof trace>["vectorLegs"]>[number];
+  // The vault's stored-vector health verdict rides on the SAME entry as an optional field — never a second
+  // entry, never a change of `path`. It is the cache read when the store opened: no SQL here, inside the timed leg.
+  const storedHealth = cachedVectorHealth(store.db).kind === "bad" ? { storedVectorHealth: "bad" as const } : {};
+  // The once-per-process warning, written here — before any timed leg — because a daemon-served leg never reaches
+  // the store's search wrapper that writes it. From the cache: no SQL.
+  healthFaultsFor(store.db);
   const recordVectorLeg = (leg: "primary" | "prior" | "deep") => (path: VecExecStatus, protocol?: VecResponseProtocol, vectorFaults?: number): VectorLegEntry | undefined => {
     if (!trace) return undefined;
-    const entry: VectorLegEntry = { leg, path, ...(protocol ? { protocol } : {}), ...(vectorFaults ? { vectorFaults } : {}) };
+    const entry: VectorLegEntry = { leg, path, ...(protocol ? { protocol } : {}), ...(vectorFaults ? { vectorFaults } : {}), ...storedHealth };
     (trace.vectorLegs ??= []).push(entry);
     return entry;
   };

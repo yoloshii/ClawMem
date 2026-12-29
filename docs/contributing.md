@@ -106,6 +106,31 @@ bin/
   clawmem             Wrapper script (sets env defaults)
 ```
 
+## Release checklist
+
+ClawMem has no CI, so these run on the maintainer's machine before every release:
+
+1. **The suite and the type check.** `bun test` from the repository root, and `npx tsc --noEmit` (see above).
+2. **sqlite-vec pin tests on every admitted build (v0.46.0).** Filtered vector search passes the eligible fragment ids into sqlite-vec's KNN query, and relies on that form's exact results; `tests/unit/sqlite-vec-pin.test.ts` pins them. `bun test` runs it on the build the lockfile installs. For every other build that `package.json`'s `sqlite-vec` range admits, install that build in a scratch directory, take the path its own `getLoadablePath()` returns, and run the file alone against it:
+
+   ```bash
+   CLAWMEM_TEST_SQLITE_VEC_PATH=/path/to/that/build/vec0.so bun test tests/unit/sqlite-vec-pin.test.ts
+   CLAWMEM_TEST_SQLITE_VEC_PATH=/path/to/that/build/vec0.so bun test tests/unit/sqlite-vec-chunk-sentinel.test.ts
+   ```
+
+   The second file is a sentinel (v0.46.0): it pins a sqlite-vec defect (a zero vector first in a chunk hides the chunk
+   from a cosine KNN query). When it FAILS on a build, that build changed the behaviour: revisit the stored-vector
+   health verdict and its docs before admitting the build.
+
+   A build that fails stays out of the range and out of `VEC_E_ALLOWLIST` (`src/store.ts`). A new build joins both together, and only after it passes.
+3. **The installer check (v0.46.0)**, on the release's complete `package.json` and `bun.lock`, in an empty scratch directory:
+
+   ```bash
+   scripts/check-sqlite-vec-install.sh /tmp/clawmem-vec-install-check
+   ```
+
+   It checks that lockfile-only resolution with npm and Bun puts the wrapper and all five sqlite-vec platform packages at the range's first build; that, for every admitted build, real installs of a package packed from the complete `package.json` (every dependency kept, sqlite-vec pinned to that build), as a project dependency (npm, Bun hoisted and isolated) and globally (`npm install -g --prefix`, `bun add -g`), find the binary at the wrapper's version through the installed wrapper's own `getLoadablePath()`, run from the installed package's directory under Bun and Node; that `package.json` declares no `sqlite-vec-*` platform package; and that `bun.lock` holds the wrapper and all five platform packages at one admitted version. A missing tool, an unreadable input, a failed install or a check that never ran is a `FAIL`, and the run ends by comparing its pass count with the full matrix (53 checks with one extra Bun). Each install takes about 0.8 GB and is deleted after its checks; the npm and Bun caches stay in the scratch directory (about 2 GB with two Bun binaries). It needs the npm registry. Set `EXTRA_BUNS` to cover more Bun binaries. Any `FAIL` blocks the release.
+
 ## Pull request guidelines
 
 1. **Describe what and why** — not just what changed, but why

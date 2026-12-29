@@ -4,6 +4,109 @@ For upgrade instructions (migration steps, opt-in features, verification command
 
 ---
 
+## v0.46.0 — exact filtered vector search; a recorded stored-vector health verdict; hybrid `memory_retrieve` ranks by relevance
+
+### Filtered vector search is exact
+
+A vector search with a filter (a collection scope, a date window, the WHY lane's observations-only scope, or the
+default `_clawmem` exclusion) scanned the whole index and filtered afterwards, so a small collection next to a large
+one could come back short or empty.
+
+- A filtered search now passes the eligible fragments' ids into sqlite-vec's KNN query and searches only those, in
+  rounds, until it holds `limit` documents or none remain. With only the default exclusion, it runs the ordinary scan
+  first and continues over the eligible set when that comes back short. A search that finishes is exact.
+- **`degradedReason` values changed.** A search cut short after eight rounds is marked `round-cap` (the documents it
+  holds are the nearest, in order); one whose caller's time budget ran out is marked `deadline` (only internal callers
+  pass one: no MCP tool, REST route or CLI command). `excluded-dominant` and `cap-truncation` are no longer produced; a
+  client that matches on them should match the new values.
+- **Only verified sqlite-vec builds run the exact path:** 0.1.9 and 0.1.7-alpha.2, the two builds `package.json` now
+  admits, after a start-up self-check. On any other build, or when the check fails, every filtered search runs the
+  older path and is marked `vec-capability` ([troubleshooting](docs/troubleshooting.md)).
+- `package.json` no longer lists the sqlite-vec platform packages; the sqlite-vec package installs its own. The old list
+  did not match it: it named `sqlite-vec-win32-x64` where the package uses `sqlite-vec-windows-x64`, and it had no
+  Linux arm64 entry.
+- The vector daemon serves unfiltered searches only. Filtered searches run in the calling process; a filtered request
+  to the daemon is answered `unsupported-filter`.
+
+- **A very broad filter can cost more time.** The exact search compares every eligible fragment. Two of the three broad
+  filters measured are slower than before, when they were fast and incomplete; the third is faster. Measured on a copy of a vault in daily use (54,000 documents,
+  330,000 vectors of 2,560 dimensions; one machine; sqlite-vec 0.1.7-alpha.2; 99 queries per row; the vector search alone):
+
+  | Filter (share of documents) | limit | 95% done within, v0.45.0 | v0.46.0 | documents returned, v0.45.0 (mean) |
+  |---|---|---|---|---|
+  | scope on the largest collection (95%) | 5 | 2.0 s | 3.3 s | 2.8 of 5 |
+  | | 20 | 2.1 s | 3.6 s | 11.6 of 20 |
+  | | 30 | 2.2 s | 3.7 s | 17.7 of 30 |
+  | last 90 days, `_clawmem` included (84%) | 20 | 2.1 s | 3.3 s | 14.5 of 20 |
+  | | 30 | 2.2 s | 3.6 s | 21.9 of 30 |
+  | observations only (73%) | 5 | 7.7 s | 2.9 s | all |
+  | | 20 | 6.6 s | 3.1 s | all |
+  | | 30 | 6.8 s | 3.3 s | all |
+
+  v0.46.0 returned the exact list for every query. sqlite-vec 0.1.9 took the same time and returned the
+  same documents in a shorter check (13 queries for each of four searches, two of them from this table). All eight rows missed the speed target set for this release, 250 ms above
+  the fastest exact method measured beside it: by 0.03 to 0.16 s for observations only, by 0.38 to 0.63 s for the other
+  two. A faster route for broad filters is future work.
+- **The other cases measured are as fast as before or faster** (95% done within). The default `_clawmem` exclusion: 2.38 s
+  before and after when the ordinary scan fills the list, 6.9 s down to 4.0 s when it does not. Small collections (about 300 to 9,000
+  documents), the last 7 days, and date windows with the default exclusion were last measured in November on a smaller copy
+  (258,000 vectors), and each was faster than before: with that exclusion, the last 90 days went from 4.5 s to 1.0 s and the
+  last 7 days from 7.5 s to 0.8 s (limit 20). An unfiltered search does not change.
+
+Details: [MCP tools](docs/reference/mcp-tools.md), [architecture](docs/concepts/architecture.md).
+
+### Hybrid `memory_retrieve` ranks by relevance
+
+`memory_retrieve`'s hybrid mode passed raw RRF scores (at most about 0.13) into composite scoring, whose search term
+has weight 0.5 next to recency and type confidence on a 0–1 scale. Relevance therefore added at most about 0.065, and
+age and content type decided the ranking, not the query. The fused scores are now rescaled to (0, 1] by the best fused
+score before composite scoring. The fused order is unchanged, and graph anchors keep the fusion scale. Thanks
+@m1amgn ([PR #31](https://github.com/yoloshii/ClawMem/pull/31)) for the fix and its tests.
+
+### Stored-vector health verdict
+
+A stored vector whose cosine distance cannot be computed (a zero vector, or one with a NaN or infinite element) can make
+a vector search miss nearer vectors stored next to it, and nothing in the result shows it (measured on both admitted
+sqlite-vec builds: in a two-chunk table, one stored first in the earlier chunk hid that whole chunk). v0.43.7 stopped
+storing such vectors and can remove old ones, but a search still could not tell whether a vault holds any.
+
+- A full scan's result is now recorded IN the vault as its **stored-vector health verdict**. The watcher runs one scan
+  automatically on a vault that has none (once; in short read transactions; at most 3 attempts; stopped at 20 minutes);
+  `clawmem doctor --full` and `clawmem repair vectors --run` record one too.
+- While the verdict counts bad vectors, every vector search of the vault is marked `degraded` — MCP, REST, CLI `--json`, and
+  the hook trace (`storedVectorHealth: "bad"`) — even when the search itself met none of them. The reason is
+  `vector-fault`; a reply with a single `degradedReason` field keeps another reason the leg has (such as `vec-capability`).
+  `vectorFaults` still counts only the rows a search met. So `vector-fault` now has three sources: stored vectors this
+  search met (counted in `vectorFaults`), a query vector the embedding endpoint answered malformed (as in v0.43.7), and
+  — new — a vault known to hold unusable stored vectors. The marking stays until a full scan records 0 bad. Reply
+  shapes: [REST](docs/reference/rest-api.md#response-format), [CLI `--json`](docs/reference/cli.md#search-cli).
+- The causal pipeline's graph expansion (WHY and ENTITY queries) now checks its query vector itself, as the other
+  vector paths do, instead of relying on the embedding client to have checked it. Every shipped caller uses the built-in
+  client, which already refuses a malformed vector, so no reply changes; a caller with another client would have had a
+  malformed vector traversed with, and now has it refused (the graph legs are skipped, `causal:graph` is listed as
+  `vector-fault`).
+- `clawmem doctor --full` and `clawmem repair vectors --run` now WRITE one row (`vault_flags`, flag `vector-health`);
+  the plain `clawmem doctor` writes nothing. `repair vectors --run --json` gains `healthVerdict`.
+- New file beside each vault: `<vault>.vector-health.lock` (a small SQLite file holding the producers' lock).
+- Before replacing a vault's files (a restore), stop every ClawMem process that has it open: see the upgrading guide.
+
+Details: [CLI reference](docs/reference/cli.md#stored-vector-health-verdict-v0460).
+
+### Upgrading
+
+Restart `clawmem watch` and `clawmem serve`, and reconnect open sessions: an old server keeps the old filtered search. No schema
+change. See [upgrading](docs/guides/upgrading.md).
+
+### Verification
+
+- Full suite on Bun 1.3.14 and on 1.4.2: 273 files, 5,277 pass, 0 fail, 3 todo on each (each file in its own process, 30 s per test; sqlite-vec
+  0.1.7-alpha.2). The 40 vector, store and MCP route test files also pass on sqlite-vec 0.1.9, on both. No new type errors; the two in `src/` are fixed.
+- The installer check of the release checklist: 53 of 53.
+- Filtered results against an independent exact scan of all 330,000 vectors: 960 searches (eight broad cases, 120 queries), every one exact.
+- A cross-model adversarial review of the design, code, tests and docs to zero remaining findings.
+
+---
+
 ## v0.45.0 — A-MEM notes and links without a model, unless you want one
 
 For each indexed document A-MEM asked the LLM for a note, for the types of its links, and for rewrites of its neighbours' notes. The stock 1.7B model answered with the example values in the prompts. On a vault in daily use

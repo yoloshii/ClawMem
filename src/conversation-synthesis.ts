@@ -246,7 +246,7 @@ function normalizeExtractedFact(
 
   const links: ExtractedFactLink[] = Array.isArray(obj.links)
     ? (obj.links as unknown[])
-        .map((l) => {
+        .map((l): ExtractedFactLink | null => {
           if (!l || typeof l !== "object") return null;
           const link = l as Record<string, unknown>;
           const targetTitle =

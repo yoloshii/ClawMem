@@ -93,6 +93,12 @@ describe("the degraded entries of one vector leg (operator ruling 17 A)", () => 
   });
 
   it("a single-leg reply keeps the older reason in its field and carries the count", () => {
+    // A fault entry FIRST (e.g. intent_search's external causal leg) and another leg's own reason after it (the observation
+    // leg's vec-capability): the flat field keeps the non-fault reason; the count rides beside it.
+    expect(flatDegraded([
+      { leg: "causal:vector", reason: "vector-fault", vectorFaults: 3 },
+      { leg: "causal:observation-vector", reason: "vec-capability" },
+    ])).toEqual({ degraded: true, degradedReason: "vec-capability", vectorFaults: 3 });
     expect(flatDegraded([])).toEqual({});
     expect(flatDegraded([{ leg: "vsearch", reason: "vector-fault" }])).toEqual({ degraded: true, degradedReason: "vector-fault" });
     expect(flatDegraded([{ leg: "vsearch", reason: "vector-fault", vectorFaults: 2 }])).toEqual({ degraded: true, degradedReason: "vector-fault", vectorFaults: 2 });

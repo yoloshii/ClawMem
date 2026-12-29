@@ -253,6 +253,23 @@ All responses are JSON. Search/retrieve responses include:
 
 When `compact=false`, results include `modifiedAt`, `confidence`, and full `body` instead of `snippet`.
 
+**Degraded vector legs (v0.43.7; more reasons since v0.46.0).** When a vector leg of `/search` or `/retrieve` was
+degraded, the reply adds `"degraded": true` and `degradedLegs`, a list of `{ "leg", "reason", "vectorFaults"? }`; both
+are absent otherwise. `leg` is `vector` (the semantic or hybrid vector leg) or, on the causal route, `causal:vector`,
+`causal:observation-vector` or `causal:graph`. `reason` is a filtered leg's own reason (`round-cap` or
+`vec-capability`; see [MCP tools](mcp-tools.md)), or `vector-fault` in one of three cases:
+
+- the leg skipped stored vectors whose distance was not usable — counted in `vectorFaults`;
+- the embedding endpoint answered the query with a malformed vector: the leg returns nothing (`semantic` mode falls
+  back to BM25; the causal route skips that leg);
+- (v0.46.0) the vault's [stored-vector health verdict](cli.md#stored-vector-health-verdict-v0460) counts bad vectors —
+  without `vectorFaults` when the leg met none.
+
+```json
+{ "query": "auth", "mode": "hybrid", "count": 3, "degraded": true,
+  "degradedLegs": [ { "leg": "vector", "reason": "vector-fault", "vectorFaults": 2 } ], "results": [ … ] }
+```
+
 **Byte-order marks (v0.43.7).** An identifier in a request — a collection name, a document path or selector — that
 starts with U+FEFF or U+FFFE gets `400` with a message naming the field; it is never stripped. The `query` of `/search` and `/retrieve` loses its leading marks. A request that meets a stored identifier
 written with such a mark by an older version can fail with `500` and the guard's message, or return incomplete

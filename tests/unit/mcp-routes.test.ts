@@ -17,7 +17,7 @@ import { createHash } from "crypto";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { buildMcpServer } from "../../src/mcp.ts";
-import { createStore, canonicalDocId, type Store } from "../../src/store.ts";
+import { createStore, canonicalDocId, resetVecCapabilityForTests, type Store } from "../../src/store.ts";
 import { setDefaultLlamaCpp } from "../../src/llm.ts";
 import { hashContent } from "../../src/indexer.ts";
 import { applyCompositeScoring } from "../../src/memory.ts";
@@ -285,7 +285,7 @@ describe("visibility exclusion — all six retrieval routes", () => {
 });
 
 describe("degraded-marker propagation at the handler level (T9-M5)", () => {
-  it("vsearch reports excluded-dominant through structuredContent when the hard cap prevents fill", async () => {
+  it("vsearch past the 4096 hard cap now fills from the non-internal set; a degraded leg's reason still reaches structuredContent and the note", async () => {
     // Push the vector table past the 4096 hard cap with internal-only nearest neighbors:
     // the handler cannot inject a test cap, so this exercises the REAL production cap.
     // Seeded RAW inside ONE transaction — 4,100 individual insertEmbedding() calls each
@@ -316,11 +316,27 @@ describe("degraded-marker propagation at the handler level (T9-M5)", () => {
       }
     })();
 
+    // Before, escalation stopped at the cap with excluded-dominant and no user document; E over the
+    // non-internal ids now returns both needles (the nearest user documents) and nothing is degraded.
     const res = await call("vsearch", { query: "captest probe", compact: true, minScore: 0, limit: 5 });
-    expect(res.structuredContent?.degraded).toBe(true);
-    expect(res.structuredContent?.degradedReason).toBe("excluded-dominant");
-    const note = (res.content ?? []).map(cnt => cnt.text ?? "").join("\n");
-    expect(note).toContain("includeInternal");
+    expect(res.structuredContent?.degraded).toBeUndefined();
+    const got = ((res.structuredContent?.results ?? []) as { path: string }[]).map(r => r.path);
+    expect(got.slice(0, 2)).toEqual(["user/captest-user0.md", "user/captest-user1.md"]);
+
+    // Propagation with a reason the exact search still produces: a sqlite-vec build off the allowlist runs today's
+    // escalation, starved at the cap → `vec-capability` reaches structuredContent and the guidance note.
+    process.env.CLAWMEM_TEST_VEC_VERSION = "v0.1.99";
+    resetVecCapabilityForTests();
+    try {
+      const deg = await call("vsearch", { query: "captest probe", compact: true, minScore: 0, limit: 5 });
+      expect(deg.structuredContent?.degraded).toBe(true);
+      expect(deg.structuredContent?.degradedReason).toBe("vec-capability");
+      const note = (deg.content ?? []).map(cnt => cnt.text ?? "").join("\n");
+      expect(note).toContain("sqlite-vec build failed the filtered-search check");
+    } finally {
+      delete process.env.CLAWMEM_TEST_VEC_VERSION;
+      resetVecCapabilityForTests();
+    }
   }, 30_000);
 });
 
