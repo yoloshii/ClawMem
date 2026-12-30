@@ -5089,6 +5089,7 @@ export type VecCapability = { ok: boolean; version: string | null; reason?: stri
 let vecCapabilityVerdict: VecCapability | null = null;
 let vecCapabilityWarned = false;
 let vecInvariantWarned = false;
+let vecAbsentWarned = false;
 let vecPhaseTestHook: ((phase: string) => void) | null = null;
 let vecFirstRoundKTestOverride: typeof vecFirstRoundK | null = null;
 
@@ -5099,7 +5100,9 @@ export function setVecFirstRoundKForTests(fn: typeof vecFirstRoundK | null): voi
 }
 
 /** In-memory self-check of E's query shape on the loaded build: four rows; the `json_each`
- * form must return the exact top-k of its id set, and a one-id list exactly one row. */
+ * form must return the exact top-k of its id set, and a one-id list exactly one row. A list that names an id
+ * without a vector must return no rows or the right ones, never a part of them: the core repairs only the
+ * empty answer. */
 function vecSelfCheck(): boolean {
   const m = openDatabase(":memory:");
   try {
@@ -5112,7 +5115,11 @@ function vecSelfCheck(): boolean {
     const q = new Float32Array([1, 0]);
     const topTwo = (knn.all(q, 2, JSON.stringify(["d_0", "b_0", "c_0"])) as { hash_seq: string }[]).map(r => r.hash_seq);
     const one = (knn.all(q, 4, JSON.stringify(["c_0"])) as { hash_seq: string }[]).map(r => r.hash_seq);
-    return topTwo.join(",") === "b_0,c_0" && one.join(",") === "c_0";
+    const allOrNothing = [["x_0", "c_0", "b_0"], ["c_0", "x_0", "b_0"], ["c_0", "b_0", "x_0"]].every(ids => {
+      const got = (knn.all(q, 4, JSON.stringify(ids)) as { hash_seq: string }[]).map(r => r.hash_seq).join(",");
+      return got === "" || got === "b_0,c_0";
+    });
+    return topTwo.join(",") === "b_0,c_0" && one.join(",") === "c_0" && allOrNothing;
   } finally {
     m.close();
   }
@@ -5145,10 +5152,11 @@ export function vecCapability(db: Database): VecCapability {
   return verdict;
 }
 
-/** TEST-ONLY: forget the memoized capability verdict and its one-time warning. */
+/** TEST-ONLY: forget the memoized capability verdict and the one-time warnings of the filtered search. */
 export function resetVecCapabilityForTests(): void {
   vecCapabilityVerdict = null;
   vecCapabilityWarned = false;
+  vecAbsentWarned = false;
 }
 
 function warnOnceVecCapability(cap: VecCapability): void {
@@ -5161,7 +5169,8 @@ function warnOnceVecCapability(cap: VecCapability): void {
  * TEST-ONLY phase seams. A hook set here runs at every checkpoint phase (a test's
  * concurrent commit); CLAWMEM_TEST_VEC_PHASE=<phase> with CLAWMEM_TEST_VEC_PHASE_DELAY_MS=<ms>
  * busy-waits at one phase so a deadline test lands expiry exactly there. Phases: `eligibility`
- * (after E and the first id list are built), `match:<n>` (after round n's MATCH), `hydrate:<n>`
+ * (after E and the first id list are built, again when ids without a vector left it), `absent-ids` (after a MATCH that returned nothing, before its ids are
+ * checked), `absent-dropped` (after the ids without a vector left E), `match:<n>` (after round n's MATCH), `hydrate:<n>`
  * (after round n's hydration), `final` (inside the final hydration). Both are no-ops unless set.
  */
 export function setVecPhaseHookForTests(hook: ((phase: string) => void) | null): void {
@@ -5297,6 +5306,23 @@ function vecSearchCore(
       const usable = new Set(scan.hits.map(h => h.hash_seq));
       return { scan, faulted: rows.filter(r => !usable.has(r.hash_seq)).map(r => r.hash_seq) };
     };
+    /** Drop from E every id that has no vector row. True when there was one. */
+    const dropAbsentIds = (idsJson: string): boolean => {
+      const absent = new Set((db.prepare(`
+        SELECT j.value AS id FROM json_each(?) j
+        WHERE NOT EXISTS (SELECT 1 FROM main.vectors_vec_rowids r WHERE r.id = j.value)
+      `).all(idsJson) as { id: string }[]).map(r => r.id));
+      if (absent.size === 0) return false;
+      if (!vecAbsentWarned) {
+        vecAbsentWarned = true;
+        console.error(`[clawmem] filtered vector search skipped ${absent.size} fragment(s) that have no stored vector; \`clawmem doctor\` counts them, \`clawmem embed --force\` rebuilds them`);
+      }
+      for (const [hash, seqs] of byHash) {
+        const kept = seqs.filter(seq => !absent.has(`${hash}_${seq}`));
+        if (kept.length > 0) byHash.set(hash, kept); else byHash.delete(hash);
+      }
+      return true;
+    };
     /** Drop ONE id from E: `hash`'s other fragments stay eligible. */
     const dropId = (hashSeq: string): void => {
       const cut = hashSeq.lastIndexOf("_");
@@ -5401,12 +5427,25 @@ function vecSearchCore(
         // Checkpoint after eligibility + the first id list, on BOTH paths.
         eligibilityChecked = true;
         vecPhase("eligibility");
-        if (expired()) return finish("deadline");
       }
+      if (expired()) return finish("deadline"); // before every MATCH, with the list built
       const k = firstERound
         ? (vecFirstRoundKTestOverride ?? vecFirstRoundK)(mode, limit, ids.length, roundCap)
         : Math.min(roundCap, ids.length);
       const { scan, faulted } = screenRound(knnStmt.all(queryVec.embedding, k, idsJson) as { hash_seq: string; distance: unknown }[]);
+      // sqlite-vec answers with NO rows when the id list names one that has no vector. A fragment can lose its vector
+      // (doctor's "metadata row(s) missing a vector"), and E comes from the metadata. So an empty answer is checked:
+      // the absent ids leave E and the same round is asked again. A healthy vault never pays for the check.
+      if (scan.scanned === 0) {
+        vecPhase("absent-ids");
+        if (expired()) return finish("deadline");
+        if (dropAbsentIds(idsJson)) {
+          vecPhase("absent-dropped");
+          if (byHash.size === 0) return finish();
+          eligibilityChecked = false; // a new first list: its checkpoint runs again
+          continue;
+        }
+      }
       const hits = scan.hits;
       rounds++;
       scanned += scan.scanned;

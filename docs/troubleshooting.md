@@ -94,6 +94,7 @@ Common issues when running ClawMem with hooks, MCP server, or OpenClaw plugin. O
 
 **`clawmem doctor` reports a content_vectors ↔ vectors_vec desync**
 - `doctor` now runs a vault-wide consistency check: every `content_vectors` metadata row must have a matching `vectors_vec` entry and vice-versa. A nonzero "metadata rows missing a vector" / "orphan vectors" count (or "vectors_vec is MISSING but N content_vectors rows exist") means the two are out of sync — historically caused by an interrupted dimension migration on a pre-v0.11.0 build.
+- Effect on search: a fragment without its vector cannot be found by vector search; keyword search still finds its document. On v0.46.0 one such fragment also emptied every filtered vector search that covered it (a collection scope, a date window), with no `degraded` mark; v0.46.1 searches the rest.
 - Fix: `clawmem embed --force` rebuilds both tables atomically from scratch.
 
 **Two `clawmem embed` runs at once / "Another embed is already in progress"**

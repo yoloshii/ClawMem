@@ -4,7 +4,22 @@ For upgrade instructions (migration steps, opt-in features, verification command
 
 ---
 
-## v0.46.1 — linking a new note stalls the watcher for seconds, not a minute
+## v0.46.1 — linking a new note stalls the watcher for seconds, not a minute; one missing vector no longer empties a filtered search
+
+### Filtered vector search survives a missing vector
+
+In v0.46.0 one stored fragment without its vector was enough to make a filtered vector search return nothing. It hit every
+search whose filter covered that fragment, and some searches with only the default `_clawmem` exclusion. The empty reply
+carried no `degraded` mark.
+
+- sqlite-vec answers with no rows when the list of ids it is given names one that has no vector. ClawMem now drops such ids
+  and asks again, and says so once per process on stderr. The document stays searchable through its other fragments.
+- The check runs only after an empty answer, so a vault without the problem searches as fast as before. A vault with it
+  pays for the check on each such search.
+- `clawmem doctor` counts these fragments as "metadata row(s) missing a vector". `clawmem embed --force` rebuilds them.
+- The start-up self-check of the sqlite-vec build now covers this case too.
+
+### Linking a new note
 
 On a large vault the watcher stopped answering for most of a minute each time its background worker linked a new note,
 three notes in a row. One statement computed the distance from the note to every document. The vector daemon runs in the

@@ -62,9 +62,13 @@ docker compose up -d reranker                      # /v1/rerank on :8090
 
 ---
 
-## v0.46.1: linking a new note stalls the watcher for seconds, not a minute
+## v0.46.1: linking a new note stalls the watcher for seconds, not a minute; one missing vector no longer empties a filtered search
 
-No schema change, no setting. Restart `clawmem watch`: linking runs there. Existing links stay as they are.
+No schema change, no setting. Restart `clawmem watch` (linking runs there) and `clawmem serve`, and reconnect open agent
+sessions (filtered searches run in those). Existing links stay as they are.
+
+If `clawmem doctor` reports "metadata row(s) missing a vector", v0.46.0 returned nothing for a filtered vector search that
+covered such a row. This version searches the rest; `clawmem embed --force` rebuilds the missing vectors.
 
 The fast way needs a clean [stored-vector health verdict](../reference/cli.md#stored-vector-health-verdict-v0460). The
 watcher tries to record one in the background from its first start on v0.46.0 or later; until a clean one is there, and for

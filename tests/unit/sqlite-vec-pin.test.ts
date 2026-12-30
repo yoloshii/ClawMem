@@ -147,6 +147,24 @@ describe(`sqlite-vec pin`, () => {
     expect((db.prepare(`SELECT hash_seq FROM pin WHERE embedding MATCH ? AND k = 10 AND hash_seq IN (?)`).all(q, ids[42]!) as unknown[]).length).toBe(0);
   });
 
+  it("a list that names an id without a vector returns 0 rows wherever the id stands (the core drops such ids and asks again)", () => {
+    const rand = mulberry32(23);
+    const q = unit(rand);
+    const known = sample(rand, 5_000).map(i => ids[i]!);
+    const ask = (list: string[]) => (db.prepare(knnSql).all(q, 60, JSON.stringify(list)) as unknown[]).length;
+    expect(ask(known)).toBe(60);
+    for (const at of [0, 2_500, 5_000]) expect(ask([...known.slice(0, at), "no-such-fragment_0", ...known.slice(at)])).toBe(0);
+  });
+
+  it("the key table lists exactly the ids that have a vector, also after a delete (the core reads it to find the absent ones)", () => {
+    const keys = () => (db.prepare(`SELECT count(*) AS c FROM main.pin_rowids WHERE id = ?`).get("key-check_0") as { c: number }).c;
+    expect(keys()).toBe(0);
+    db.prepare(`INSERT INTO pin (hash_seq, embedding) VALUES (?, ?)`).run("key-check_0", unit(mulberry32(29)));
+    expect(keys()).toBe(1);
+    db.prepare(`DELETE FROM pin WHERE hash_seq = ?`).run("key-check_0");
+    expect(keys()).toBe(0);
+  });
+
   it("k above 4096 is rejected (the per-round cap E relies on)", () => {
     const q = unit(mulberry32(11));
     expect(() => db.prepare(`SELECT hash_seq FROM pin WHERE embedding MATCH ? AND k = 4097`).all(q)).toThrow();
