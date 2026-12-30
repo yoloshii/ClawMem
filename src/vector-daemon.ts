@@ -119,7 +119,8 @@ type VecResp =
   // `protocols` (v0.38 hydrated daemon) advertises the response protocols this daemon can serve —
   // the watcher-preflight capability attestation (t84: only a `live` daemon attesting hydrated-v1
   // makes a daemon-required run authoritative; old clients ignore the extra field).
-  | { pong: true; db: string; pid: number; protocols?: string[] }
+  // `warming`: the daemon answers scans `busy` until the index is in memory (old clients ignore the field).
+  | { pong: true; db: string; pid: number; protocols?: string[]; warming?: boolean }
   // Hydrated response lines (each is its own newline-delimited frame):
   | { protocol: typeof HYDRATED_PROTOCOL; count: number; deadlineProtocol?: string; vectorFaultProtocol?: string; vectorFaults?: number }
   | { entry: ProjectedVecResult }
@@ -400,6 +401,10 @@ export async function startVectorDaemon(
   // screened here, so nothing reaches the wire or the projection that the predicate did not judge.
   scan: (query: string, model: string, limit: number, deadline?: MonoDeadline) => Promise<VecScan | VecHit[]> =
     (query, model, limit, deadline) => searchVecMatch(store.db, query, model, limit, deadline),
+  // True while the index is still being read into memory (the watcher's first warm-up). A scan would then read it
+  // from disk on THIS event loop, so the request gets `busy` at once: its hook goes to FTS without waiting out its
+  // deadline, and the daemon stays able to answer. Asked per request.
+  warming: () => boolean = () => false,
 ): Promise<VectorDaemonHandle | null> {
   const sockPath = vecDaemonSocketPath(store.dbPath);
   try {
@@ -480,7 +485,7 @@ export async function startVectorDaemon(
       // O1 activation, the relative-budget deadline protocol (§4: NEVER advertised while any
       // deadline path read wall time — both O1 ratchets are at zero in this build).
       if (parsed && typeof parsed === "object" && parsed.ping === true) {
-        respond(socket, { pong: true, db: store.dbPath, pid: process.pid, protocols: [HYDRATED_PROTOCOL, DEADLINE_PROTOCOL, VECTOR_FAULT_PROTOCOL] });
+        respond(socket, { pong: true, db: store.dbPath, pid: process.pid, protocols: [HYDRATED_PROTOCOL, DEADLINE_PROTOCOL, VECTOR_FAULT_PROTOCOL], ...(warming() ? { warming: true } : {}) });
         return;
       }
       // O1 §4 version skew, detected by FIELD PRESENCE before anything is decoded: a pre-O1
@@ -569,7 +574,7 @@ export async function startVectorDaemon(
       respond(socket, { error: "expired" });
       return;
     }
-    if (scanInFlight) {
+    if (scanInFlight || warming()) {
       respond(socket, { error: "busy" });
       return;
     }
@@ -898,7 +903,7 @@ export async function daemonVecMatch(dbPath: string, req: VecReq, deadline: Mono
  * stale socket), `error` on timeout/malformed reply. Never rejects.
  */
 export type DaemonPingResult =
-  | { status: "ok"; db: string; pid: number; protocols: string[] }
+  | { status: "ok"; db: string; pid: number; protocols: string[]; warming?: boolean }
   /** A LIVE clawmem daemon that predates the ping protocol (pre-v0.38): it answered the frame with its exact `malformed` refusal, so a listener speaking the daemon protocol serves this vault's path-keyed socket — but it cannot attest DB/pid. */
   | { status: "legacy" }
   | { status: "absent" | "error" };
@@ -951,7 +956,7 @@ export async function daemonPing(dbPath: string, timeoutMs: number): Promise<Dae
             if ("pong" in resp && resp.pong === true && typeof resp.db === "string"
               && typeof resp.pid === "number" && Number.isInteger(resp.pid) && resp.pid > 0
               && (resp.protocols === undefined || (Array.isArray(resp.protocols) && resp.protocols.every((p) => typeof p === "string")))) {
-              finish({ status: "ok", db: resp.db, pid: resp.pid, protocols: (resp.protocols as string[] | undefined) ?? [] });
+              finish({ status: "ok", db: resp.db, pid: resp.pid, protocols: (resp.protocols as string[] | undefined) ?? [], ...(resp.warming === true ? { warming: true } : {}) });
             }
             else if ("error" in resp && resp.error === "malformed" && Object.keys(resp).length === 1) finish({ status: "legacy" });
             else finish({ status: "error" });
@@ -969,7 +974,7 @@ export async function daemonPing(dbPath: string, timeoutMs: number): Promise<Dae
 
 /** Operational liveness/ownership state of a vault's vector daemon (codex t77 F5). */
 export type VectorDaemonHealth =
-  | { status: "live"; socket: string; db: string; pid: number; protocols: string[] }
+  | { status: "live"; socket: string; db: string; pid: number; protocols: string[]; warming?: boolean }
   /** Attested (exact DB + pid) but WITHOUT hydrated-v1, deadline-rel-v1 or (since v0.43.7) vf1 (t84/t89 P1, O1 §4, 82.2 D4): live, NOT Path-A authoritative — the v0.38 hook classifies its answers `skew` and falls back to FTS. */
   | { status: "live-raw"; socket: string; db: string; pid: number; protocols: string[] }
   /** A live clawmem daemon predating the ping protocol (pre-v0.38 watcher): serves this vault's path-keyed socket, cannot attest DB/pid — liveness is established, attestation is not. */
@@ -1009,7 +1014,7 @@ export async function vectorDaemonHealth(dbPath: string, timeoutMs = 2000): Prom
   // 82.2 D4: and the vector-fault protocol — a daemon without `vf1` answers scans the new clients class as
   // `skew`, so certifying it `live` would say the opposite of what every reply does.
   return pong.protocols.includes(HYDRATED_PROTOCOL) && pong.protocols.includes(DEADLINE_PROTOCOL) && pong.protocols.includes(VECTOR_FAULT_PROTOCOL)
-    ? { status: "live", socket, db: pong.db, pid: pong.pid, protocols: pong.protocols }
+    ? { status: "live", socket, db: pong.db, pid: pong.pid, protocols: pong.protocols, ...(pong.warming ? { warming: true } : {}) }
     : { status: "live-raw", socket, db: pong.db, pid: pong.pid, protocols: pong.protocols };
 }
 

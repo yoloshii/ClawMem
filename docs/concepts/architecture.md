@@ -116,6 +116,8 @@ The sqlite-vec `MATCH` is synchronous and `bun:sqlite` has no interrupt handler,
 
 **Unfiltered only (v0.46.0).** The daemon serves unfiltered scans. The client wrappers refuse to send a filter, and a daemon answers a filtered request with `unsupported-filter` (the caller falls back to FTS); filtered searches run in the calling process (see Search above).
 
+**Start-up (v0.47.1).** A scan of an index that is not in the OS page cache reads it from disk and would block the watcher until it is done. So a child process reads the vectors into the cache first, several chunks at a time, and until it ends the daemon answers `busy` at once: the prompt uses keyword search and does not wait. The watcher's background workers, which search vectors too, start after it. The health commands say so while it lasts. The warm-up is stopped after ten minutes at most, and the daemon then searches whatever the cache holds. The same child runs again every ten minutes, without the `busy` answer ([settings](../reference/configuration.md#vector-cache-warm-up)).
+
 **Health.** A ping names the exact DB and pid behind the socket and advertises the protocols it serves. `clawmem doctor` and `clawmem vec-daemon-health` report `live` only when both `hydrated-v1` and `deadline-rel-v1` are advertised — the one state in which the hook's vector deadline holds. `live-raw` (attested, a protocol missing) and `live-legacy` (a pre-v0.38 watcher without the ping) prove a listener only. See [vec-daemon-health](../reference/cli.md) and, for version mismatches, [troubleshooting](../troubleshooting.md).
 
 ## Graphs

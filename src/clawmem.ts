@@ -15,8 +15,6 @@ import { setupHermesPlugin, hermesPluginState, parseHermesSetupArgs } from "./he
 import { retryOnBusyAsync, isSqliteBusyError } from "./busy-retry.ts";
 import {
   createStore,
-  prewarmVectors,
-  startPeriodicPrewarm,
   resolvePrewarmIntervalMs,
   enableProductionMode,
   getDefaultDbPath,
@@ -38,6 +36,7 @@ import { storableVector, isRefusedEmbedResponse } from "./vector-guard.ts";
 import { cliVectorLeg, cliVectorReport, VECTOR_SEARCH_UNAVAILABLE, type CliVectorLeg } from "./cli-vector-leg.ts";
 import { finaliseEmbedAbort, type EmbedChargeReceipt } from "./embed-abort.ts";
 import { startVectorDaemon, vectorDaemonHealth, type VectorDaemonHandle } from "./vector-daemon.ts";
+import { createVectorPrewarmer, prewarmNote, startPeriodicPrewarm, type PrewarmResult } from "./vector-prewarm.ts";
 import {
   getDefaultLlamaCpp,
   setDefaultLlamaCpp,
@@ -3713,6 +3712,10 @@ async function cmdWatch() {
   let watcherHandle: { close: () => void } | null = null;
   let checkpointTimerHandle: Timer | null = null;
   let prewarmTimerHandle: ReturnType<typeof setInterval> | null = null;
+  // Made before the signal handlers, started later: a signal that arrives in between still finds it, and a stopped
+  // prewarmer starts no reader.
+  const prewarmer = createVectorPrewarmer(s.dbPath);
+  let backgroundStarted: Promise<void> = Promise.resolve();
   let vectorDaemonHandle: VectorDaemonHandle | null = null;
   let stopWorker: import("./stop-worker.ts").StopWorkerHandle | null = null;
 
@@ -3723,13 +3726,16 @@ async function cmdWatch() {
   // its own withWorkerLease finally block before we close the store.
   const shutdown = async (signal: string) => {
     console.log(`\n${c.dim}[watch] Received ${signal}, shutting down...${c.reset}`);
-    // Clear the periodic prewarm FIRST — before the awaited worker drains below. The timer is
-    // unref'd but still fires while the loop is alive; a tick landing mid-drain would run the
-    // synchronous ~1.5 GB scan and delay shutdown. Clearing it here is the only guard against that.
+    // Stop the warm-up FIRST — before the awaited worker drains below — so no reader starts or keeps
+    // running while the watcher drains.
     if (prewarmTimerHandle) {
       clearInterval(prewarmTimerHandle);
       prewarmTimerHandle = null;
     }
+    prewarmer.stop();
+    // The background workers start when the first warm-up ends. One that is starting now is waited for, so that it is
+    // stopped below; after `stop()` none starts.
+    await backgroundStarted.catch(() => { /* it did not start: nothing to stop */ });
     // Stop the vector daemon early — before the awaited worker drain below — so no new socket-driven
     // scan starts mid-shutdown. close() stops the listener and unlinks the socket file.
     if (vectorDaemonHandle) {
@@ -3759,11 +3765,6 @@ async function cmdWatch() {
   process.on("SIGINT", () => { void shutdown("SIGINT"); });
   process.on("SIGTERM", () => { void shutdown("SIGTERM"); });
 
-  // 62.1 D11: the stop-pipeline worker (and, with no collection to watch, the vector daemon) start before anything that
-  // needs a collection — the worker drains what no later Stop will, on a vault with no collections too.
-  stopWorker = await startStopWorkerForWatch(s);
-  console.log(`${c.dim}[watch] stop-pipeline worker started (every 60s)${c.reset}`);
-
   // The one-time stored-vector health check. The watcher only SPAWNS the supervisor (detached; its
   // own entry file, no SQLite) and never waits: the supervisor runs the check as its child and kills it at the limit.
   // The check itself scans only a vault with no verdict, at most 3 attempts.
@@ -3787,9 +3788,67 @@ async function cmdWatch() {
     }
   }, WAL_CHECKPOINT_INTERVAL);
 
+  // Bring the stored vectors into the OS page cache now, and again on an interval: under memory pressure the kernel
+  // can evict them between two prompts. Only this one long-lived process does it (never the per-session MCP
+  // processes: N cold reads at once would be an I/O storm), and a CHILD process reads, because a scan here would
+  // block the vector daemon and the file events for as long as the disk takes. Until the FIRST warm-up ends nothing
+  // on this event loop should scan the cold index either: the daemon answers `busy` at once (startVectorDaemon's
+  // `warming`), so a prompt goes to keyword search without waiting for a timeout, and the background workers wait.
+  // CLAWMEM_PREWARM_INTERVAL_MS=0 turns the interval off; resolvePrewarmIntervalMs applies the 60 s floor.
+  let warming = true;
+  let lastWarmupFailed = false;
+  const reportWarmup = (result: PrewarmResult, always: boolean) => {
+    const note = prewarmNote(result);
+    // The interval speaks only when it starts to fail: a line every 10 minutes says nothing.
+    if (note && (always || (result.status === "failed" && !lastWarmupFailed))) console.log(`${c.dim}[watch] ${note}${c.reset}`);
+    lastWarmupFailed = result.status === "failed";
+  };
+  const startBackgroundWork = async () => {
+    // 62.1 D11: the stop-pipeline worker drains what no later Stop will, on a vault with no collections too.
+    stopWorker = await startStopWorkerForWatch(s);
+    console.log(`${c.dim}[watch] stop-pipeline worker started (every 60s)${c.reset}`);
+    if (collections.length === 0) return;
+
+    // v0.8.2: Light + heavy maintenance lane workers (opt-in via env vars).
+    // Hosting them in `cmdWatch` makes the long-lived watcher service the
+    // canonical host for both lanes — `clawmem-watcher.service` runs 24/7
+    // under systemd, so the heavy lane's quiet-window logic actually sees a
+    // live worker at the configured hours regardless of whether any Claude
+    // Code session is open. `cmdMcp` (stdio MCP) keeps the same env-var
+    // gates as a fallback host, but warns when CLAWMEM_HEAVY_LANE=true
+    // since per-session MCPs are short-lived. Both hosts share the same
+    // DB-backed `worker_leases` exclusivity (heavy lane v0.8.0, light lane
+    // v0.8.2), so running both at once is safe.
+    if (Bun.env.CLAWMEM_ENABLE_CONSOLIDATION === "true") {
+      const llm = getDefaultLlamaCpp();
+      const intervalMs = parseInt(Bun.env.CLAWMEM_CONSOLIDATION_INTERVAL || "300000", 10);
+      console.log(`${c.dim}[watch] Starting consolidation worker (light lane, interval=${intervalMs}ms)${c.reset}`);
+      startConsolidationWorker(s, llm, intervalMs);
+    }
+    if (Bun.env.CLAWMEM_HEAVY_LANE === "true") {
+      const llm = getDefaultLlamaCpp();
+      const cfg = parseHeavyLaneConfigFromEnv();
+      console.log(`${c.dim}[watch] Starting heavy maintenance lane worker${c.reset}`);
+      stopHeavyLane = startHeavyMaintenanceWorker(s, llm, cfg);
+    }
+  };
+  backgroundStarted = (async () => {
+    const result = await prewarmer.run();
+    warming = false;
+    if (result === null || result.status === "stopped") return;   // shutting down
+    reportWarmup(result, true);
+    await startBackgroundWork();
+  })();
+  const prewarmIntervalMs = resolvePrewarmIntervalMs(Bun.env.CLAWMEM_PREWARM_INTERVAL_MS);
+  prewarmTimerHandle = startPeriodicPrewarm(prewarmer, prewarmIntervalMs, (result) => reportWarmup(result, false));
+  if (prewarmTimerHandle) {
+    console.log(`${c.dim}[watch] periodic vector prewarm every ${Math.round(prewarmIntervalMs / 1000)}s${c.reset}`);
+  }
+  const startDaemon = () => startVectorDaemon(s, (msg) => console.log(`${c.dim}${msg}${c.reset}`), undefined, () => warming);
+
   if (collections.length === 0) {
     console.log(`${c.yellow}!${c.reset} No collections configured — nothing to watch; the stop-pipeline worker and the vector daemon keep running. Add one with: clawmem collection add <path> --name <name>`);
-    vectorDaemonHandle = await startVectorDaemon(s, (msg) => console.log(`${c.dim}${msg}${c.reset}`));
+    vectorDaemonHandle = await startDaemon();
     // Block forever — shutdown is driven by signal handlers registered above.
     await new Promise(() => {});
   }
@@ -3800,62 +3859,10 @@ async function cmdWatch() {
   }
   console.log(`${c.dim}Press Ctrl+C to stop.${c.reset}`);
 
-  // v0.8.2: Light + heavy maintenance lane workers (opt-in via env vars).
-  // Hosting them in `cmdWatch` makes the long-lived watcher service the
-  // canonical host for both lanes — `clawmem-watcher.service` runs 24/7
-  // under systemd, so the heavy lane's quiet-window logic actually sees a
-  // live worker at the configured hours regardless of whether any Claude
-  // Code session is open. `cmdMcp` (stdio MCP) keeps the same env-var
-  // gates as a fallback host, but warns when CLAWMEM_HEAVY_LANE=true
-  // since per-session MCPs are short-lived. Both hosts share the same
-  // DB-backed `worker_leases` exclusivity (heavy lane v0.8.0, light lane
-  // v0.8.2), so running both at once is safe.
-  if (Bun.env.CLAWMEM_ENABLE_CONSOLIDATION === "true") {
-    const llm = getDefaultLlamaCpp();
-    const intervalMs = parseInt(Bun.env.CLAWMEM_CONSOLIDATION_INTERVAL || "300000", 10);
-    console.log(`${c.dim}[watch] Starting consolidation worker (light lane, interval=${intervalMs}ms)${c.reset}`);
-    startConsolidationWorker(s, llm, intervalMs);
-  }
-  if (Bun.env.CLAWMEM_HEAVY_LANE === "true") {
-    const llm = getDefaultLlamaCpp();
-    const cfg = parseHeavyLaneConfigFromEnv();
-    console.log(`${c.dim}[watch] Starting heavy maintenance lane worker${c.reset}`);
-    stopHeavyLane = startHeavyMaintenanceWorker(s, llm, cfg);
-  }
-
-  // Prewarm the sqlite-vec chunks into OS page cache ONCE, in the single long-lived watcher
-  // process only (never in the per-session MCP processes — N concurrent cold scans would be an
-  // I/O storm). The context-surfacing UserPromptSubmit hook runs a SYNCHRONOUS sqlite-vec MATCH
-  // that cannot be time-bounded in-thread (bun:sqlite exposes no interrupt); a cold ~1.5 GB scan
-  // can blow the hook's 8-15s budget. A single warm scan here keeps the hook-path scan sub-second.
-  // Deferred + best-effort so it never delays watcher startup and never throws.
-  setTimeout(() => {
-    try {
-      // prewarmVectors is embed-independent and returns true ONLY when a scan actually ran,
-      // so we never log a false-positive "prewarmed" (embed down at boot / no vectors yet).
-      if (prewarmVectors(s.db)) console.log(`${c.dim}[watch] vector cache prewarmed${c.reset}`);
-    } catch { /* best-effort: unexpected SQL error */ }
-  }, 0);
-
-  // B5 Option C: keep the vector payload warm against OS page-cache eviction BETWEEN hook calls.
-  // The one-shot prewarm above warms once; on a long-running host under memory pressure the kernel
-  // can evict the payload and let a cold synchronous MATCH creep back into the context-surfacing
-  // hook path. Re-touching the pages on an interval biases the kernel LRU toward keeping them
-  // resident (a PROBABILITY reduction, not a hard cap — the hard cap is the deferred BACKLOG
-  // Source 46 daemon). Cleared FIRST in shutdown(); the handle is unref'd so it never keeps the
-  // process alive by itself. resolvePrewarmIntervalMs enforces a strict parse + 60s floor so a
-  // stray tiny value (e.g. "1", or "1e3" which parseInt would read as 1) cannot schedule a
-  // near-continuous scan loop. Set CLAWMEM_PREWARM_INTERVAL_MS=0 to disable. Default 10 min.
-  const prewarmIntervalMs = resolvePrewarmIntervalMs(Bun.env.CLAWMEM_PREWARM_INTERVAL_MS);
-  prewarmTimerHandle = startPeriodicPrewarm(s.db, prewarmIntervalMs);
-  if (prewarmTimerHandle) {
-    console.log(`${c.dim}[watch] periodic vector prewarm every ${Math.round(prewarmIntervalMs / 1000)}s${c.reset}`);
-  }
-
   // BACKLOG Source 46: vector-query daemon — HARD cap on the cold synchronous MATCH. Runs Step 1 off
   // the hook's event loop on this long-lived watcher; the hook connects only when the socket exists,
   // so it is a pure optimization layer (null on bind failure → the hook keeps its in-process fallback).
-  vectorDaemonHandle = await startVectorDaemon(s, (msg) => console.log(`${c.dim}${msg}${c.reset}`));
+  vectorDaemonHandle = await startDaemon();
 
   watcherHandle = startWatcher(dirs, {
     debounceMs: 2000,
@@ -3957,6 +3964,9 @@ async function cmdReindex(args: string[]) {
 // Doctor (Health Check)
 // =============================================================================
 
+/** What the health lines add while the daemon still answers scans `busy` (startVectorDaemon's `warming`). */
+const VECTOR_DAEMON_WARMING = " (the watcher has just started and is loading the vectors into memory; until that ends, prompts use keyword search)";
+
 /**
  * `clawmem vec-daemon-health [--db <path>] [--json]` — the machine-decisive
  * form of the doctor's vector-daemon check (codex t77 F5 / t89 P1): exit 0
@@ -3984,7 +3994,7 @@ async function cmdVecDaemonHealth(args: string[]) {
   if (values.json) {
     console.log(JSON.stringify({ ...h, checked_db: dbPath, live: listening, authoritative, attested: h.status === "live" || h.status === "live-raw" }));
   } else if (h.status === "live") {
-    console.log(`${c.green}✓${c.reset} vector daemon LIVE for ${dbPath} (pid ${h.pid}, ${h.socket}) — hydrated-v1 + deadline-rel-v1 attested; the hook's vector deadline is authoritative`);
+    console.log(`${c.green}✓${c.reset} vector daemon LIVE for ${dbPath} (pid ${h.pid}, ${h.socket}) — hydrated-v1 + deadline-rel-v1 attested; the hook's vector deadline is authoritative${h.warming ? VECTOR_DAEMON_WARMING : ""}`);
   } else if (h.status === "live-raw") {
     console.log(`${c.yellow}⚠${c.reset} vector daemon LIVE but NOT fully capable for ${dbPath} (pid ${h.pid}, ${h.socket}; advertised: ${h.protocols.join(", ") || "none"}) — the deadline contract needs hydrated-v1 AND deadline-rel-v1; restart 'clawmem watch' on v0.38+ for the deadline-authoritative path`);
   } else if (h.status === "live-legacy") {
@@ -4265,7 +4275,7 @@ async function cmdDoctor(args: string[] = []) {
     const s = getStore();
     const h = await vectorDaemonHealth(s.dbPath);
     if (h.status === "live") {
-      console.log(`${c.green}✓${c.reset} Vector daemon: live (pid ${h.pid}) on ${h.socket} — hydrated-v1 + deadline-rel-v1 attested; the context-surfacing hook's vector deadline is authoritative on this host`);
+      console.log(`${c.green}✓${c.reset} Vector daemon: live (pid ${h.pid}) on ${h.socket} — hydrated-v1 + deadline-rel-v1 attested; the context-surfacing hook's vector deadline is authoritative on this host${h.warming ? VECTOR_DAEMON_WARMING : ""}`);
     } else if (h.status === "live-raw") {
       // t89 P1 + O1 §4: liveness without deadline authority — the daemon serves the raw-hit
       // execution or ignores the relative budget, not the certified Path-A contract.

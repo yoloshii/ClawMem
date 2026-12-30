@@ -1610,6 +1610,9 @@ export function getVecTableDim(db: Database): number | null {
  * first and would silently no-op). Returns true ONLY if a scan actually ran (a vector table with a
  * known dimension exists), so callers never log a false-positive "warmed". The k-NN MATCH is
  * brute-force, so it touches every vector chunk — exactly the payload we want cache-resident.
+ *
+ * SYNCHRONOUS: on a cold index of several GB it blocks its process for minutes. Only the eval harness's own daemon
+ * child uses it, before it reports ready; the watcher warms the cache in a child process (vector-prewarm.ts).
  */
 export function prewarmVectors(db: Database): boolean {
   const dim = getVecTableDim(db);
@@ -1619,39 +1622,8 @@ export function prewarmVectors(db: Database): boolean {
   return true;
 }
 
-/**
- * Keep the sqlite-vec payload resident in the OS page cache by re-running the brute-force
- * prewarm on an interval. The one-shot prewarm at watcher startup warms the cache ONCE; on a
- * long-running host under memory pressure the kernel can evict the (potentially ~1.5 GB) vector
- * payload between hook calls, and the next cold SYNCHRONOUS MATCH in the context-surfacing hook
- * path can then blow the 8-15s hook budget (bun:sqlite exposes no interrupt, so an in-flight
- * scan cannot be abandoned). Re-touching the pages biases the kernel LRU toward keeping them
- * resident — a PROBABILITY reduction, NOT a hard cap. The hard cap (moving the blocking scan off
- * the hook's event loop so its deadline can fire) is the deferred BACKLOG Source 46 daemon.
- *
- * Best-effort: never throws; a per-tick failure is swallowed so the timer keeps running. Returns
- * the interval handle (the caller MUST clear it on shutdown) or null when disabled (intervalMs
- * <= 0 or non-finite). The handle is unref'd so it never by itself keeps the process alive.
- * `onPrewarm(ran)` is an optional observability hook fired after each attempt — `ran` is whether
- * a scan actually executed (i.e. a dimensioned vector table exists).
- */
-export function startPeriodicPrewarm(
-  db: Database,
-  intervalMs: number,
-  onPrewarm?: (ran: boolean) => void,
-): ReturnType<typeof setInterval> | null {
-  if (!Number.isFinite(intervalMs) || intervalMs <= 0) return null;
-  const timer = setInterval(() => {
-    let ran = false;
-    try { ran = prewarmVectors(db); } catch { /* best-effort: unexpected SQL error */ }
-    if (onPrewarm) { try { onPrewarm(ran); } catch { /* observer must never break the timer */ } }
-  }, intervalMs);
-  (timer as { unref?: () => void }).unref?.();
-  return timer;
-}
-
 /** Floor for the periodic re-prewarm interval. Below this, a large-vault (~1.5 GB) brute-force scan
- *  runs near-continuously and can saturate the watcher event loop + I/O, so any smaller positive
+ *  runs near-continuously and can saturate the I/O, so any smaller positive
  *  request is clamped UP to this value. */
 export const PREWARM_MIN_INTERVAL_MS = 60_000;
 /** Default periodic re-prewarm interval when CLAWMEM_PREWARM_INTERVAL_MS is unset or unparseable. */
@@ -1659,7 +1631,7 @@ export const PREWARM_DEFAULT_INTERVAL_MS = 600_000;
 
 /**
  * Resolve the raw CLAWMEM_PREWARM_INTERVAL_MS env value into a SAFE interval for the watcher. This
- * policy is kept OUT of the permissive `startPeriodicPrewarm` mechanism (so unit tests can still use
+ * policy is kept OUT of the permissive `startPeriodicPrewarm` mechanism (vector-prewarm.ts) (so unit tests can still use
  * tiny intervals) and applied only on the production env path.
  *   - unset / empty / unparseable → default (600000). Garbage must NOT silently disable the
  *     mitigation, nor be read as a tiny interval.

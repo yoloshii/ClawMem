@@ -175,9 +175,10 @@ async function spawnAndStop(
     if (expectStdoutSubstring && stdoutBuf.includes(expectStdoutSubstring)) {
       break;
     }
-    if (!expectStdoutSubstring && stdoutBuf.includes("Watching ")) {
-      // No specific banner expected — wait for the generic watcher banner
-      // so we know cmdWatch has reached the worker startup section.
+    if (!expectStdoutSubstring && stdoutBuf.includes("stop-pipeline worker started")) {
+      // No specific banner expected — wait for the first background worker. The opt-in
+      // workers start right after it (all of them once the vector warm-up has ended), so
+      // from here on their absence means something.
       break;
     }
     await Bun.sleep(50);
@@ -295,12 +296,13 @@ describe("cmdWatch worker hosting (v0.8.2 Ext 2)", () => {
         INDEX_PATH: fixture.vaultPath,
         CLAWMEM_CONFIG_DIR: fixture.configDir,
       },
-      null, // No specific banner — wait for the generic "Watching ..." line
+      null, // No specific banner — wait for the worker that always starts
       8000,
       fixture.tmpRoot,
     );
 
     expect(result.stdout).toContain("Watching ");
+    expect(result.stdout).toContain("[watch] stop-pipeline worker started");   // reached: the others would be next
     expect(result.stdout).not.toContain("[watch] Starting consolidation worker");
     expect(result.stdout).not.toContain("[watch] Starting heavy maintenance lane worker");
     expect(result.exitCode).toBe(0);

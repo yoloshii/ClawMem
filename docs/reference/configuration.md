@@ -129,6 +129,16 @@ ClawMem's mutation contract.
 |---|---|---|
 | `CLAWMEM_WATCH_MAX_DIRS` | `500` | **v0.40.1.** The most directories `clawmem watch` watches under one collection path. At startup the watcher walks each collection path, skipping excluded directories, and watches every directory it finds up to this cap. Since v0.40.3 a directory made while the watcher runs is watched too and counts against the same cap: when a collection path reaches it, the log prints `WARNING: <path> is at its cap of <cap> watched dirs` once, and directories made while it stays at the cap go unwatched (a watched directory that is removed frees its place). A collection path whose startup walk was already over the cap watches no new directory. Past the cap, its log prints `WARNING: <path> has N dirs — watching the first <cap>`, and a change in an unwatched directory reaches the vault only on the collection's next full index pass (`clawmem update`). Raise it for a collection with more directories, or narrow the collection path. Each watched directory is one OS watch; on Linux that is an inotify watch, counted against the per-user `fs.inotify.max_user_watches` limit that every process shares (`cat /proc/sys/fs/inotify/max_user_watches`), so leave room for editors and other watchers. Each collection's startup `[watcher]` line gives its count (`watching N dirs`, or `watching the first <cap>` when capped), and each `[watcher] new directory <path>: watching N dirs` or `replaced directory` line since adds to it (the line prints once the directory's tree is taken on). Once no such line is pending, their sum is an upper bound on the watcher's kernel watches: overlapping collection paths register some directories twice, and the kernel counts each directory once — [troubleshooting](../troubleshooting.md) shows how to read the exact count. Unset or empty means `500`; any other value that is not a positive integer also falls back to `500`, with a warning line. Read when the watcher starts, so restart it after a change. |
 
+### Vector cache warm-up
+
+`clawmem watch` reads the stored vectors into the OS page cache when it starts and again on an interval, so that a
+prompt's vector search does not wait for the disk. A child process does the reading (v0.47.1).
+
+| Variable | Default | Effect |
+|---|---|---|
+| `CLAWMEM_PREWARM_INTERVAL_MS` | `600000` | Milliseconds between two warm-ups. `0` leaves only the one at start; a smaller value than `60000` counts as `60000`. |
+| `CLAWMEM_PREWARM_READERS` | `8` | **v0.47.1.** How many parts of the index are read at the same time, 1 to 32. The default suits an SSD. On a spinning disk try `1`: the watcher logs how long the warm-up at start took (`vector cache prewarmed (… MB in … s)`). |
+
 ## Hooks, session & paths
 
 | Variable | Default | Effect |

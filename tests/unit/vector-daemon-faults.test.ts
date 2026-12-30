@@ -128,6 +128,29 @@ describe("the daemon answers with its fault count and the vf1 attestation", () =
   });
 });
 
+describe("while the index is being read into memory", () => {
+  test("a scan request is answered `busy` at once and never scans; the health check says so; both end with the warm-up", async () => {
+    const { store, inProcess } = fakeStore("warming");
+    let warming = true, scans = 0;
+    const daemon = await startVectorDaemon(store, () => {}, async () => { scans++; return [HIT]; }, () => warming);
+    cleanups.push(() => daemon!.close());
+    expect(await daemonVecMatch(store.dbPath, RAW, dl(2000))).toEqual({ status: "busy" });
+    expect(await daemonVecMatch(store.dbPath, HYDRATED, dl(2000))).toEqual({ status: "busy" });
+    // The hook's leg: no results (its keyword search carries the turn), and no scan in the hook's own process.
+    const statuses: string[] = [];
+    expect(await searchVecBounded(store, "q", "m", 5, undefined, undefined, undefined, dl(2000), (s) => statuses.push(s))).toEqual([]);
+    expect(statuses).toEqual(["busy"]);
+    expect({ scans, inProcess: inProcess.calls }).toEqual({ scans: 0, inProcess: 0 });
+    expect(await vectorDaemonHealth(store.dbPath, 1000)).toMatchObject({ status: "live", warming: true });
+    // A bad request is still named as one.
+    expect(JSON.parse((await rawRequest(vecDaemonSocketPath(store.dbPath), JSON.stringify({ ...HYDRATED, limit: 0, remainingBudgetMs: 2000 }) + "\n"))[0]!)).toEqual({ error: "bad_request" });
+
+    warming = false;
+    expect(await daemonVecMatch(store.dbPath, RAW, dl(2000))).toEqual({ status: "ok", results: [HIT], vectorFaults: 0 });
+    expect(await vectorDaemonHealth(store.dbPath, 1000)).not.toHaveProperty("warming");
+  });
+});
+
 describe("an answer without the vf1 attestation is skew — the count is unknown, never zero", () => {
   test("raw and hydrated answers of an old daemon are `skew`, naming vf1", async () => {
     const raw = dbPathFor("old-raw");

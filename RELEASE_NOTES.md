@@ -4,6 +4,31 @@ For upgrade instructions (migration steps, opt-in features, verification command
 
 ---
 
+## v0.47.1 — the watcher answers while it loads its vectors
+
+At every start `clawmem watch` reads the stored vectors into memory, so that the first prompts do not wait for the disk. It
+did this in its own process, with one long call. On a vault with 5.3 GB of vectors that took 2 to 8 minutes after a
+restart or a boot. All that time the vector daemon did not answer, so each prompt waited for its vector search to time out,
+and changed files were not indexed. The same call ran again every ten minutes and blocked the daemon for about 3 seconds.
+
+- **A child process reads the vectors now**, and the watcher goes on working. A note saved during the start is indexed.
+- **The reading is much faster.** The old way fetched one 4 KB page at a time; the child reads eight parts of the index at
+  once. In a side-by-side start on a quiet SSD with an empty file cache (a fresh copy of that vault) the reading took 6
+  seconds instead of 33. The vector daemon answered after 4 seconds instead of 37, and the first vector result came after 14
+  instead of 43. A busy disk or a fragmented file makes all of these longer. Vectors that are in memory already take under a
+  second.
+- **Until the vectors are loaded, a prompt gets keyword results at once** instead of after a timeout, and the background
+  workers wait. `clawmem doctor` and `clawmem vec-daemon-health` say so while it lasts. This also holds for the second or
+  so after a restart with the vectors still in memory, when a vector search would have worked before.
+- New setting: `CLAWMEM_PREWARM_READERS` (default 8). We have not tested a spinning disk, where reading several parts at
+  once can be slower; there, try `1`. `CLAWMEM_PREWARM_INTERVAL_MS`, there since v0.17.0, is now
+  [documented](docs/reference/configuration.md#vector-cache-warm-up) too.
+- A watcher without collections loads its vectors as well. It did not before.
+
+Also new: a guide on [task diaries](docs/guides/task-diaries.md) by [m1amgn](https://github.com/m1amgn) (#40).
+
+---
+
 ## v0.47.0 — settings for other embedding and rerank servers; `clawmem setup hermes`
 
 Five contributions by [Arvin7liu](https://github.com/Arvin7liu) (#33 to #37).

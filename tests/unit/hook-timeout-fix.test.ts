@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createStore, prewarmVectors, startPeriodicPrewarm, resolvePrewarmIntervalMs, PREWARM_MIN_INTERVAL_MS, PREWARM_DEFAULT_INTERVAL_MS, resolveStore } from "../../src/store.ts";
+import { createStore, prewarmVectors, resolvePrewarmIntervalMs, PREWARM_MIN_INTERVAL_MS, PREWARM_DEFAULT_INTERVAL_MS, resolveStore } from "../../src/store.ts";
 import { hashContent } from "../../src/indexer.ts";
 import { wasPromptSeenRecently } from "../../src/hooks.ts";
 import { clearConfigCache } from "../../src/config.ts";
@@ -127,61 +127,6 @@ describe("prewarmVectors — embed-independent, honest success (Change 4 fix)", 
     // No CLAWMEM_EMBED_URL and no embed server running: the zero-vector MATCH must still scan and
     // return true. (A searchVec()-based prewarm would fail here because getEmbedding returns null.)
     expect(prewarmVectors(store.db)).toBe(true);
-    store.close();
-  });
-});
-
-describe("startPeriodicPrewarm — periodic re-warm keeps the OS cache hot (B5 Option C)", () => {
-  // The watcher's one-shot prewarm warms the OS page cache ONCE. Under memory pressure the kernel
-  // can evict the vector payload between hook calls, letting a cold synchronous MATCH creep back
-  // into the context-surfacing hook path. A periodic re-touch biases the LRU to keep it resident.
-  // These lock in: disabled == no handle/no firing; a real interval fires REPEATEDLY and actually
-  // scans; and the handle is cleanly clearable (the watcher shutdown-cleanup contract).
-  it("returns null when disabled (intervalMs <= 0) and never fires", async () => {
-    const store = createStore(":memory:");
-    store.ensureVecTable(4);
-    let ticks = 0;
-    const timer = startPeriodicPrewarm(store.db, 0, () => { ticks++; });
-    expect(timer).toBeNull();                 // disabled → no handle
-    await new Promise(r => setTimeout(r, 40));
-    expect(ticks).toBe(0);                     // nothing scheduled
-    store.close();
-  });
-
-  it("treats a non-finite / negative interval as disabled", () => {
-    const store = createStore(":memory:");
-    store.ensureVecTable(4);
-    expect(startPeriodicPrewarm(store.db, NaN)).toBeNull();  // parseInt("garbage") → NaN
-    expect(startPeriodicPrewarm(store.db, -5)).toBeNull();
-    store.close();
-  });
-
-  it("fires REPEATEDLY on the interval, actually scans, and STOPS after clearInterval", async () => {
-    const store = createStore(":memory:");
-    store.ensureVecTable(4);
-    // One real vector so prewarmVectors performs an actual scan (ran === true).
-    const now = new Date().toISOString();
-    const hash = hashContent("doc a" + "a.md");
-    seedContent(store.db, hash, "doc a", now);
-    store.insertDocument("c", "a.md", "a.md", hash, now, now);
-    store.insertEmbedding(hash, 0, 1, new Float32Array([1, 0, 0, 0]), "m1", now, "full", null, "c/a.md");
-
-    let ticks = 0;
-    let lastRan = false;
-    const timer = startPeriodicPrewarm(store.db, 15, (ran) => { ticks++; lastRan = ran; });
-    expect(timer).not.toBeNull();
-
-    await new Promise(r => setTimeout(r, 90));      // ~6 ticks at 15ms
-    const whileActive = ticks;
-    // Bug-first: a one-shot (setTimeout) or a stub that never re-fires would leave this <= 1.
-    expect(whileActive).toBeGreaterThanOrEqual(2);  // genuinely PERIODIC, not one-shot
-    expect(lastRan).toBe(true);                     // it scanned the populated vec table
-
-    clearInterval(timer!);
-    const atClear = ticks;
-    await new Promise(r => setTimeout(r, 60));
-    // Bug-first: a leaked (un-clearable) timer would keep incrementing past shutdown.
-    expect(ticks).toBe(atClear);                    // cleanly stoppable == shutdown-safe
     store.close();
   });
 });

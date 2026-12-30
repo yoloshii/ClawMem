@@ -457,6 +457,12 @@ builders operate on — so archiving documents legitimately lowers the total.
 - `speed` profile disables vector search entirely, so documents that rank via the hybrid lanes (BM25 + vector agreement compounds fused mass) may not survive membership or admission on BM25 alone.
 - Not a bug — this is the intended tradeoff. Use `balanced` or `deep` for richer retrieval.
 
+**Prompts get keyword results only, right after the watcher started**
+- The watcher first loads the stored vectors into memory, and prompts use keyword search until that ends. `clawmem doctor` says so while it lasts, and the watcher logs `vector cache prewarmed (… MB in … s)` at the end.
+- Before v0.47.1 the watcher did this in its own process: on a large vault the vector daemon did not answer (`clawmem doctor`: `unresponsive`) and file changes were not seen for minutes after every start. Upgrade and restart the watcher.
+- If it takes long on a spinning disk, try [`CLAWMEM_PREWARM_READERS=1`](reference/configuration.md#vector-cache-warm-up).
+- `vector cache warm-up failed: …` names the reason. The daemon then searches anyway, and the first searches may be slow.
+
 **Semantic matches vanished after an upgrade — surfacing looks keyword-only (v0.38.0)**
 - Cause: the hook and the watcher run different ClawMem builds. The v0.38.0 vector wire refuses mixed versions in both directions. A v0.38 hook classifies an older watcher's answers `skew` and prints once per process `[clawmem] vector daemon on <socket> does not implement deadline-rel-v1 (a watcher on an older build) — vector legs degrade to FTS until 'clawmem watch' is restarted on this build`. A v0.38 watcher refuses an older hook's absolute-deadline request as `version_skew`, and that older hook falls back to FTS **silently**. Since v0.38.1 the watcher logs the first such refusal, once per run: `[vec-daemon] refused a request from a pre-v0.38 client on <socket> (absolute deadlineMs → version_skew) — …`. A v0.38.0 watcher logs nothing, so on that build this direction leaves no trace on either side. Surfacing keeps working either way; only the vector legs are lost.
 - A common way to get here: the hook command in `~/.claude/settings.json` and the watcher's service unit (its `ExecStart`, including any drop-in override) point at different installs, so upgrading one leaves the other behind.
