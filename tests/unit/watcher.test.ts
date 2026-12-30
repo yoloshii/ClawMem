@@ -30,9 +30,9 @@
 import { describe, test, expect } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
-import { join } from "path";
+import { join, relative } from "path";
 import { matchesCollectionPattern, watchTargets } from "../../src/indexer.ts";
-import { DEFAULT_MAX_WATCH_DIRS, listWatchedFiles, resolveMaxWatchDirs, startWatcher } from "../../src/watcher.ts";
+import { DEFAULT_MAX_WATCH_DIRS, listWatchedFiles, resolveMaxWatchDirs, startWatcher, walkNonExcludedDirs } from "../../src/watcher.ts";
 
 describe("matchesCollectionPattern — the watcher's pre-check", () => {
   test("a wildcard directory part matches real paths", () => {
@@ -156,9 +156,61 @@ describe("the per-collection watch cap — CLAWMEM_WATCH_MAX_DIRS", () => {
       rmSync(root, { recursive: true, force: true });
     }
     const line = logs.find((l) => l.includes(root)) ?? "";
-    expect(line).toContain("has 6 dirs");
+    expect(line).toContain("has more than 3 dirs");
     expect(line).toContain("watching the first 3");
     expect(line).toContain("CLAWMEM_WATCH_MAX_DIRS");
+  });
+});
+
+describe("the startup walk", () => {
+  function tree() {
+    const root = mkdtempSync(join(tmpdir(), "clawmem-watch-walk-"));
+    for (const a of ["a", "b", "c", "node_modules", ".hidden"]) for (const b of ["x", "y", "z"]) mkdirSync(join(root, a, b), { recursive: true });
+    writeFileSync(join(root, "a", "note.md"), "one");
+    symlinkSync(join(root, "a", "note.md"), join(root, "b", "file-link"));
+    symlinkSync(join(root, "gone"), join(root, "b", "dead-link"));
+    const outside = mkdtempSync(join(tmpdir(), "clawmem-watch-walk-out-"));
+    mkdirSync(join(outside, "sub"));
+    symlinkSync(outside, join(root, "c", "dir-link"));
+    return { root, stop: () => { rmSync(root, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }); } };
+  }
+
+  test("finds each directory once, through a symlink too, and no excluded or hidden one, file or dead link", () => {
+    const t = tree();
+    try {
+      const found = walkNonExcludedDirs(t.root, 1000);
+      const rel = found.map((d) => relative(t.root, d));
+      expect(rel[0]).toBe("");
+      expect(rel.toSorted()).toEqual(["", ...["a", "b", "c"].flatMap((d) => [d, `${d}/x`, `${d}/y`, `${d}/z`]), "c/dir-link", "c/dir-link/sub"].toSorted());
+    } finally { t.stop(); }
+  });
+
+  test("over the cap it stops one past it, with the same directories first as a whole walk", () => {
+    const t = tree();
+    try {
+      const all = walkNonExcludedDirs(t.root, 1000);
+      for (let max = 1; max < all.length; max++) expect(walkNonExcludedDirs(t.root, max)).toEqual(all.slice(0, max + 1));
+      expect(walkNonExcludedDirs(t.root, all.length)).toEqual(all);
+    } finally { t.stop(); }
+  });
+});
+
+describe("startWatcher and a tree without end", () => {
+  // Two symlinks to the root give every directory two more below it, so only a walk that stops at the cap returns.
+  test("it stops at the cap", () => {
+    const root = mkdtempSync(join(tmpdir(), "clawmem-watch-loop-"));
+    symlinkSync(root, join(root, "one"));
+    symlinkSync(root, join(root, "two"));
+    const logs: string[] = [];
+    const log = console.log;
+    console.log = (...args: unknown[]) => { logs.push(args.join(" ")); };
+    try {
+      startWatcher([root], { onChanged: async () => {} }).close();
+    } finally {
+      console.log = log;
+      rmSync(root, { recursive: true, force: true });
+    }
+    expect(logs.join("\n")).toContain(`has more than ${resolveMaxWatchDirs()} dirs`);
   });
 });
 

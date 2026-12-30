@@ -4,11 +4,27 @@ For upgrade instructions (migration steps, opt-in features, verification command
 
 ---
 
+## v0.47.2 — a huge folder tree no longer holds up the watcher's start
+
+At start `clawmem watch` walks every collection path to find the directories to watch, at most 500 per path
+(`CLAWMEM_WATCH_MAX_DIRS`). It walked the whole tree first and cut the list afterwards, in one piece, so nothing else ran: the
+vector daemon did not answer and no change was seen. One collection of a single file whose path was a projects folder with
+1.4 million directories under it cost 4 to 7 minutes at every start.
+
+- **The walk stops at the cap.** That collection now takes a second at most, and the watcher watches the same directories as before.
+- The warning says `has more than 500 dirs` instead of the whole number, which nobody counts any more.
+
+**A correction to v0.47.1:** its notes blamed the loading of the vectors for all of the 2 to 8 minutes. The vectors were the
+smaller part, 31 and 41 seconds of two starts we have looked at again; the folder walk was the rest. What v0.47.1 changed
+holds, but on such a vault the start is only fast with this version.
+
+---
+
 ## v0.47.1 — the watcher answers while it loads its vectors
 
 At every start `clawmem watch` reads the stored vectors into memory, so that the first prompts do not wait for the disk. It
-did this in its own process, with one long call. On a vault with 5.3 GB of vectors that took 2 to 8 minutes after a
-restart or a boot. All that time the vector daemon did not answer, so each prompt waited for its vector search to time out,
+did this in its own process, with one long call. On a vault with 5.3 GB of vectors that took 31 and 41 seconds at two
+restarts (corrected in v0.47.2). All that time the vector daemon did not answer, so each prompt waited for its vector search to time out,
 and changed files were not indexed. The same call ran again every ten minutes and blocked the daemon for about 3 seconds.
 
 - **A child process reads the vectors now**, and the watcher goes on working. A note saved during the start is indexed.

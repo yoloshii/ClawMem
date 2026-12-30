@@ -49,10 +49,12 @@ function walksInto(name: string): boolean {
 }
 
 /**
- * Walk a directory tree, returning only directories that are NOT excluded.
- * Stops recursion into excluded subtrees (gits/, node_modules/, .git/, etc.).
+ * Walk a directory tree, returning only directories that are NOT excluded, the root first. Stops recursion into
+ * excluded subtrees (gits/, node_modules/, .git/, etc.), and stops altogether once it holds more than `max`
+ * directories: the caller watches the first `max`, and going on would only count the rest. It runs on the event loop of
+ * `clawmem watch`, so a tree of a million directories under one collection path held up everything else for minutes.
  */
-function walkNonExcludedDirs(root: string): string[] {
+export function walkNonExcludedDirs(root: string, max: number): string[] {
   const dirs: string[] = [root];
   const queue: string[] = [root];
 
@@ -73,6 +75,7 @@ function walkNonExcludedDirs(root: string): string[] {
       try {
         if (statSync(fullPath).isDirectory()) {
           dirs.push(fullPath);
+          if (dirs.length > max) return dirs;
           queue.push(fullPath);
         }
       } catch {
@@ -569,13 +572,13 @@ export function startWatcher(
     byRoot.set(rootKey, [...(byRoot.get(rootKey) ?? []), reg]);
 
     // Walk the tree, skipping excluded dirs — watch each non-excluded dir individually
-    const watchableDirs = walkNonExcludedDirs(dir);
+    const watchableDirs = walkNonExcludedDirs(dir, maxDirs);
 
     // Cap the dirs one collection path watches (CLAWMEM_WATCH_MAX_DIRS, default 500). Dirs past the cap
     // go unwatched: a change there waits for the collection's next full index pass. Such a collection path
     // watches no directory created later either.
     if (watchableDirs.length > maxDirs) {
-      console.log(`[watcher] WARNING: ${dir} has ${watchableDirs.length} dirs — watching the first ${maxDirs}; changes in the others wait for the next full index pass (clawmem update). Raise the cap with CLAWMEM_WATCH_MAX_DIRS, or narrow the collection path.`);
+      console.log(`[watcher] WARNING: ${dir} has more than ${maxDirs} dirs — watching the first ${maxDirs}; changes in the others wait for the next full index pass (clawmem update). Raise the cap with CLAWMEM_WATCH_MAX_DIRS, or narrow the collection path.`);
       watchableDirs.length = maxDirs;
       reg.adopts = false;
     } else {

@@ -25,7 +25,7 @@ EOF
 
 ### Watching large collections (v0.40.1)
 
-The watcher watches at most 500 directories under each collection path. A collection with more logs `WARNING: <path> has N dirs — watching the first 500 …` at startup, and changes in its unwatched directories reach the vault only on the next full index pass. To raise the cap, add it in a drop-in (`systemctl --user edit clawmem-watcher.service`):
+The watcher watches at most 500 directories under each collection path. A collection with more logs `WARNING: <path> has more than 500 dirs — watching the first 500 …` at startup, and changes in its unwatched directories reach the vault only on the next full index pass. To raise the cap, add it in a drop-in (`systemctl --user edit clawmem-watcher.service`):
 
 ```ini
 [Service]
