@@ -157,5 +157,6 @@ No agent configuration needed. The hooks are invisible to the agent — it just 
 
 - [Architecture](concepts/architecture.md) — understand how vaults, collections, and scoring work
 - [Setup Hooks](guides/setup-hooks.md) — customize which hooks are installed
+- [Task Diaries](guides/task-diaries.md) — keep what each task decided, tried and dropped, one file per task
 - [OpenClaw Plugin](guides/openclaw-plugin.md) — use ClawMem as OpenClaw's context engine
 - [Multi-Vault](guides/multi-vault-config.md) — separate memory domains for different projects
