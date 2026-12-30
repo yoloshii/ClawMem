@@ -6,12 +6,12 @@
 import { parseArgs } from "util";
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync, mkdtempSync, cpSync, rmSync } from "fs";
 import { tmpdir } from "os";
-import { normalizeEndpointEnv, endpointEnvNotes } from "./endpoint-env.ts";
+import { normalizeEndpointEnv, endpointEnvNotes, displayEndpoint, displayModel } from "./endpoint-env.ts";
 import { resolve as pathResolve, basename, relative as pathRelative } from "path";
 import { createHash } from "crypto";
 import { runCanaryBattery, canaryProbeInputs, cosineSim, CANARY_DRIFT_FLOOR, runSampledVectorValidation, canaryGate, persistCanaryBaselineIfFirst, type CanaryCheckResult } from "./canary.ts";
-import { readinessWaitApplies, parseWaitFlag, resolveEmbedWaitOptions, waitForRemoteEmbed, formatNotReadyMessage, formatInstantTripMessage } from "./embed-readiness.ts";
-import { setupHermesPlugin, hermesPluginState } from "./hermes-setup.ts";
+import { readinessWaitApplies, parseWaitFlag, resolveEmbedWaitOptions, waitForRemoteEmbed, formatNotReadyMessage, formatInstantTripMessage, describeEmbedEndpoint, DEFAULT_EMBED_PROBE_TIMEOUT_MS } from "./embed-readiness.ts";
+import { setupHermesPlugin, hermesPluginState, parseHermesSetupArgs } from "./hermes-setup.ts";
 import { retryOnBusyAsync, isSqliteBusyError } from "./busy-retry.ts";
 import {
   createStore,
@@ -92,7 +92,7 @@ import {
 import { readHookInput, writeHookOutput, makeEmptyOutput, type HookOutput } from "./hooks.ts";
 import { consumePendingSurfacingBookkeeping, writeSurfacingBookkeepingSpoolJob, drainSurfacingBookkeepingSpool, validateSurfacingBookkeepingJob, markedJobReport, serializeSurfacingBookkeepingJob, SPOOL_JOB_MAX_BYTES } from "./hooks/surfacing-bookkeeping.ts";
 import { contextSurfacing, assertHookBudgetConfig } from "./hooks/context-surfacing.ts";
-import { monoNow, elapsed, evidenceMs, deadlineAfter, remainingForTimeout, duration, sleep, scaled, type MonoInstant, isoNow, toDate, epochNow, epochMs } from "./clock.ts";
+import { monoNow, elapsed, evidenceMs, deadlineAfter, remainingForTimeout, duration, signalAfter, sleep, scaled, type MonoInstant, isoNow, toDate, epochNow, epochMs } from "./clock.ts";
 import { sessionBootstrap } from "./hooks/session-bootstrap.ts";
 import { decisionExtractor, unwrapContradictionArray, admitContradictionEntries } from "./hooks/decision-extractor.ts";
 import { resolveJudge, buildContradictionPrompt, extractJudgeJson, JUDGE_VERDICT_SCHEMA } from "./judge.ts";
@@ -967,12 +967,12 @@ async function cmdEmbed(args: string[]) {
         // the probe's model against what the vault was built with; abort on mismatch.
         const existingModels = s.getVecModels();
         if (existingModels.length > 1) {
-          console.error(`${c.red}Vault already contains mixed embedding models: ${existingModels.join(", ")}. Run 'clawmem embed --force' to rebuild with a single model.${c.reset}`);
+          console.error(`${c.red}Vault already contains mixed embedding models: ${existingModels.map(displayModel).join(", ")}. Run 'clawmem embed --force' to rebuild with a single model.${c.reset}`);
           process.exitCode = 1;
           return;
         }
         if (probe && probe.model && existingModels.length === 1 && existingModels[0] !== probe.model) {
-          console.error(`${c.red}Embedding model changed (${existingModels[0]} → ${probe.model}) at the same dimension. Mixing models in one vector space breaks similarity. Run 'clawmem embed --force' to rebuild with the current model.${c.reset}`);
+          console.error(`${c.red}Embedding model changed (${displayModel(existingModels[0]!)} → ${displayModel(probe.model)}) at the same dimension. Mixing models in one vector space breaks similarity. Run 'clawmem embed --force' to rebuild with the current model.${c.reset}`);
           process.exitCode = 1;
           return;
         }
@@ -2802,14 +2802,13 @@ async function cmdSetupMcp(args: string[]) {
 }
 
 async function cmdSetupHermes(args: string[]) {
-  const homeIdx = args.indexOf("--hermes-home");
-  const result = setupHermesPlugin({
-    mode: args.includes("--remove") ? "remove" : args.includes("--copy") ? "copy" : "link",
-    hermesHome: homeIdx >= 0 ? args[homeIdx + 1] : undefined,
-    sourceDir: pathResolve(import.meta.dir, "hermes"),
-  });
+  const usage = "Usage: clawmem setup hermes [--copy | --remove] [--hermes-home <dir>]";
+  if (args.includes("--help") || args.includes("-h")) { console.log(usage); return; }
+  let parsed: ReturnType<typeof parseHermesSetupArgs>;
+  try { parsed = parseHermesSetupArgs(args); } catch (err) { die(`${(err as Error).message}\n${usage}`); }
+  const result = setupHermesPlugin({ ...parsed, sourceDir: pathResolve(import.meta.dir, "hermes") });
   for (const line of result.messages) console.log(line);
-  if (result.action !== "removed") {
+  if (parsed.mode !== "remove") {
     console.log(`${c.dim}Activate with memory.provider: clawmem in ${result.hermesHome}/config.yaml (or 'hermes memory setup'), then restart Hermes.${c.reset}`);
     if (result.mode === "link") console.log(`${c.dim}Linked install: future ClawMem upgrades reach Hermes on its next restart — no copy needed.${c.reset}`);
   }
@@ -4317,7 +4316,7 @@ async function cmdDoctor(args: string[] = []) {
     // models is meaningless) even when keys/dimensions are consistent. Flag it.
     const vecModels = s.getVecModels();
     if (vecModels.length > 1) {
-      console.log(`${c.red}✗${c.reset} Embedding models: vault has MIXED models (${vecModels.join(", ")}) — heterogeneous vector space. Run 'clawmem embed --force' to rebuild with one model.`);
+      console.log(`${c.red}✗${c.reset} Embedding models: vault has MIXED models (${vecModels.map(displayModel).join(", ")}) — heterogeneous vector space. Run 'clawmem embed --force' to rebuild with one model.`);
       issues++;
     }
   } catch (err) {
@@ -4401,42 +4400,38 @@ async function cmdDoctor(args: string[] = []) {
     process.exitCode = 1;
   }
 
-  // 3b. Endpoint configuration and a live embedding round trip. A reachable server answering the
-  //     wrong path (a URL pasted with its /v1/embeddings suffix, a port owned by another service, a
-  //     model name the server does not know) used to leave documents unembedded while every index
-  //     run reported success; the backlog line above stayed green.
+  // 3d. Endpoint URLs and one live embedding request. A server that answers on the wrong path (a URL pasted with its
+  // API path, a port another service holds, a model name the server does not know) left documents without vectors
+  // while every index run reported success. Same probe as `clawmem embed`'s start-up wait.
+  // The canary and the sampled validation below ask the same server. Once a request ran out of time they ask no more;
+  // until then each of their requests to the server has the probe's time limit. Only the in-process model, which stands in
+  // once the server is known to be down, has none: its first request can load, or fetch, a model.
+  const hangMessage = "the embedding server did not answer in time";
+  let embedServerHangs = false, embedLimitMs = DEFAULT_EMBED_PROBE_TIMEOUT_MS;
+  const doctorEmbed = async (text: string) => {
+    if (embedServerHangs) throw new Error(hangMessage);
+    const remoteSignal = signalAfter(duration(embedLimitMs));
+    const reply = await getDefaultLlamaCpp().embed(text, { remoteSignal });
+    if (!reply && remoteSignal.aborted) { embedServerHangs = true; throw new Error(hangMessage); }
+    return reply;
+  };
   for (const note of endpointEnvNotes) console.log(`${c.yellow}!${c.reset} Endpoint URL: ${note}`);
   try {
-    const embedRoot = process.env.CLAWMEM_EMBED_URL?.trim();
-    const backlog = getStore().getHashesNeedingEmbedding();
-    if (!embedRoot) {
-      const local = process.env.CLAWMEM_NO_LOCAL_MODELS === "true" ? "blocked by CLAWMEM_NO_LOCAL_MODELS=true — nothing can embed" : "in-process node-llama-cpp";
-      console.log(`${process.env.CLAWMEM_NO_LOCAL_MODELS === "true" && backlog > 0 ? c.red + "✗" : c.dim + "-"}${c.reset} Embedding endpoint: CLAWMEM_EMBED_URL unset (${local})`);
-      if (process.env.CLAWMEM_NO_LOCAL_MODELS === "true" && backlog > 0) issues++;
+    const embedUrl = process.env.CLAWMEM_EMBED_URL?.trim();
+    const noLocal = process.env.CLAWMEM_NO_LOCAL_MODELS === "true";
+    if (!embedUrl) {
+      console.log(noLocal
+        ? `${c.yellow}!${c.reset} Embedding endpoint: CLAWMEM_EMBED_URL not set AND CLAWMEM_NO_LOCAL_MODELS=true — nothing can embed (no remote, no fallback)`
+        : `${c.yellow}!${c.reset} Embedding endpoint: CLAWMEM_EMBED_URL not set (in-process fallback model will be used)`);
     } else {
-      const model = process.env.CLAWMEM_EMBED_MODEL?.trim() || "embedding";
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (process.env.CLAWMEM_EMBED_API_KEY) headers["Authorization"] = `Bearer ${process.env.CLAWMEM_EMBED_API_KEY}`;
-      const url = `${embedRoot}/v1/embeddings`;
-      let verdict: { ok: true; dim: number } | { ok: false; why: string };
-      try {
-        const resp = await fetch(url, { method: "POST", headers, body: JSON.stringify({ model, input: ["clawmem doctor probe"] }), signal: AbortSignal.timeout(8000) });
-        const text = await resp.text();
-        if (!resp.ok) verdict = { ok: false, why: `HTTP ${resp.status}: ${text.replace(/\s+/g, " ").slice(0, 160)}` };
-        else {
-          const dim = (JSON.parse(text) as { data?: { embedding?: unknown[] }[] }).data?.[0]?.embedding?.length ?? 0;
-          verdict = dim > 0 ? { ok: true, dim } : { ok: false, why: "200 without data[0].embedding" };
-        }
-      } catch (e) {
-        verdict = { ok: false, why: (e as Error).message };
-      }
-      if (verdict.ok) {
-        console.log(`${c.green}✓${c.reset} Embedding endpoint: ${url} model=${model} → ${verdict.dim} dims${backlog > 0 ? ` (${backlog} pending — 'clawmem embed')` : ""}`);
-      } else {
-        console.log(`${c.red}✗${c.reset} Embedding endpoint: ${url} model=${model} failed — ${verdict.why}${backlog > 0 ? `; ${backlog} document(s) cannot be embedded until this answers` : ""}`);
-        console.log(`   ${c.dim}Set CLAWMEM_EMBED_URL to the server root (http://host:port) and CLAWMEM_EMBED_MODEL to a model the server lists at /v1/models.${c.reset}`);
-        issues++;
-      }
+      const wait = resolveEmbedWaitOptions(0);
+      if (!("error" in wait)) embedLimitMs = wait.probeTimeoutMs;
+      const probe = await getDefaultLlamaCpp().probeRemoteEmbed({ signal: signalAfter(duration(embedLimitMs)) });
+      const said = describeEmbedEndpoint(`${displayEndpoint(embedUrl)}/v1/embeddings`, probe,
+        !noLocal && !process.env.CLAWMEM_EMBED_API_KEY, getStore().getHashesNeedingEmbedding());
+      console.log(`${{ ok: `${c.green}✓`, note: `${c.yellow}!`, fault: `${c.red}✗` }[said.level]}${c.reset} Embedding endpoint: ${said.text}`);
+      if (said.level === "fault") issues++;
+      embedServerHangs = probe.kind === "timeout";
     }
   } catch (err) {
     console.log(`${c.yellow}!${c.reset} Embedding endpoint: could not check (${(err as Error).message})`);
@@ -4699,8 +4694,7 @@ async function cmdDoctor(args: string[] = []) {
       process.exitCode = 1;
     }
     try {
-      const llm = getDefaultLlamaCpp();
-      const outcome = await runCanaryBattery(t => llm.embed(t), key => s.getCanaryBaseline(key));
+      const outcome = await runCanaryBattery(doctorEmbed, key => s.getCanaryBaseline(key));
       if ("unavailable" in outcome) {
         if (vaultHasVectors) {
           console.log(`${c.red}✗${c.reset} Geometry canary: INCOMPLETE — required check could not run (${outcome.reason}). A vector vault without a validated server is unverified, not healthy.`);
@@ -4737,8 +4731,8 @@ async function cmdDoctor(args: string[] = []) {
   //     for a vector vault — exceptions are incomplete/nonzero, not green (T8-M6).
   try {
     const s = getStore();
-    const llm = getDefaultLlamaCpp();
-    const summary = await runSampledVectorValidation(s, (t: string) => llm.embed(t));
+    const summary = await runSampledVectorValidation(s, doctorEmbed);
+    if (embedServerHangs) throw new Error(hangMessage);
     if (summary.eligible === 0) {
       console.log(`${c.yellow}!${c.reset} Sampled vectors: no eligible rows (no synced embedded documents)`);
     } else if (summary.definitiveFailures.length > 0) {
@@ -6853,6 +6847,7 @@ ${c.bold}Setup:${c.reset}
   clawmem setup hooks [--remove]       Install/remove Claude Code hooks
   clawmem setup mcp [--remove]         Register/remove MCP in ~/.claude.json
   clawmem setup openclaw [--link] [--remove]   Install/remove ClawMem as OpenClaw memory plugin
+  clawmem setup hermes [--copy | --remove] [--hermes-home DIR]   Link/copy/remove the Hermes plugin
   clawmem install-service [--enable]   Install systemd watcher service
 
 ${c.bold}Indexing:${c.reset}

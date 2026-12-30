@@ -70,7 +70,7 @@
       "embed": ["causal-graph-expansion"]
     },
     "src/clawmem.ts": {
-      "embed": ["embed-run", "embed-run", "embed-run", "embed-run", "canary-check", "canary-check"],
+      "embed": ["embed-run", "embed-run", "embed-run", "embed-run", "canary-check"],
       "embedBatch": ["embed-run"]
     },
     "src/store.ts": {

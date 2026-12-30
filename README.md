@@ -122,7 +122,7 @@ After installing, here's the full journey from zero to working memory:
 | **3. Download models** | Get the model files for your chosen stack (GGUFs for all three services; for zerank-2, only a GGUF that carries its score head works) | `wget` from HuggingFace, let `node-llama-cpp` auto-download the QMD native models, or build the zerank-2 bf16 sidecar | [Inference services](docs/guides/inference-services.md) |
 | **4. Start services** | Run GPU servers (if using dedicated GPU) and background services. Optionally enable the v0.8.2 background maintenance workers in the watcher unit so consolidation + deductive synthesis run automatically. | `llama-server` for each model. systemd units for watcher + embed timer. Drop-in for the watcher to enable workers + tune intervals + set the quiet window. | [systemd services](docs/guides/systemd-services.md), [background workers](docs/guides/systemd-services.md#background-maintenance-workers-v082) |
 | **5. Decide what to index** | Add collections for your projects, notes, research, and domain docs | `clawmem collection add ~/project --name project` | The more relevant markdown you index, the better retrieval works. See [building a rich context field](docs/introduction.md#building-a-rich-context-field). |
-| **6. Connect your agent** | Hook into Claude Code, OpenClaw, Hermes, or any MCP client | `clawmem setup hooks && clawmem setup mcp` for Claude Code. `clawmem setup openclaw` for OpenClaw. Copy `src/hermes/` to Hermes plugins for Hermes. | [Integration](#integration) |
+| **6. Connect your agent** | Hook into Claude Code, OpenClaw, Hermes, or any MCP client | `clawmem setup hooks && clawmem setup mcp` for Claude Code. `clawmem setup openclaw` for OpenClaw. `clawmem setup hermes` for Hermes. | [Integration](#integration) |
 | **7. Verify** | Confirm everything is working | `clawmem doctor` (full health check) or `clawmem status` (quick index stats) | [Verify Installation](#verify-installation) |
 
 **Fastest path:** Step 1 alone gets you a working system with in-process CPU/GPU inference and default models — no manual model downloads or service configuration needed. Steps 2-4 are optional upgrades for better performance. Steps 5-6 are where you customize what gets indexed and how your agent connects.
@@ -228,7 +228,10 @@ ClawMem integrates as a native MemoryProvider plugin — Hermes's pluggable inte
 **Install:**
 
 ```bash
-# Preferred — user-plugin path (Hermes #10529, v2026.4.13+).
+# Preferred (v0.47.0): links the plugin into $HERMES_HOME/plugins/clawmem, so upgrades need no copy.
+clawmem setup hermes
+
+# By hand — the same user-plugin path (Hermes #10529, v2026.4.13+).
 # Survives `git pull` of hermes-agent and avoids dual-registration with bundled providers.
 # Copies the directory's CONTENTS, so the same command installs and upgrades.
 mkdir -p "${HERMES_HOME:-$HOME/.hermes}/plugins/clawmem"
@@ -797,11 +800,11 @@ A surfaced note gets `access_count + 1` when a turn it was injected into names i
 | `CLAWMEM_AMEM_LLM` | off | `true`: the LLM writes notes, types links and rewrites notes; needs a stronger model than the stock one |
 | `CLAWMEM_ENABLE_CONSOLIDATION` | disabled | Background worker for backlog A-MEM enrichment |
 | `CLAWMEM_CONSOLIDATION_INTERVAL` | 300000 | Worker interval in ms (min 15000) |
-| `CLAWMEM_EMBED_URL` | `http://localhost:8088` | Embedding server URL (server root; a pasted `…/v1/embeddings` or `…/v1` suffix is stripped). Uses llama-server (GPU or CPU), Ollama, oMLX or a cloud API. Falls back to in-process `node-llama-cpp` if unset. `clawmem doctor` runs a live embedding round trip against it. The same suffix stripping applies to `CLAWMEM_RERANK_URL`. |
+| `CLAWMEM_EMBED_URL` | `http://localhost:8088` | Embedding server URL: the server root. A pasted `…/v1/embeddings` or `…/v1` ending is dropped (v0.47.0), and `clawmem doctor` says so. Uses llama-server (GPU or CPU) or cloud API. Falls back to in-process `node-llama-cpp` if unset. |
 | `CLAWMEM_EMBED_API_KEY` | (none) | API key for cloud embedding. Enables cloud mode: batch embedding, provider-specific params, TPM-aware pacing. |
 | `CLAWMEM_EMBED_MODEL` | `embedding` | Model name for embedding requests. Override for cloud providers (e.g. `jina-embeddings-v5-text-small`). |
 | `CLAWMEM_EMBED_TPM_LIMIT` | `100000` | Tokens-per-minute limit for cloud embedding pacing. Match to your provider tier. |
-| `CLAWMEM_EMBED_FORMAT` | `gemma` | Prompt wrapping before embedding: `gemma` (EmbeddingGemma task prefixes), `qwen3` (Qwen3-Embedding: instruction on queries, raw passages), `plain` (BGE-M3 and most BERT-family models). Changing it changes the vector geometry — run `clawmem embed --force`. |
+| `CLAWMEM_EMBED_FORMAT` | `gemma` | **v0.47.0.** The text put around queries and documents before they are embedded: `gemma` (EmbeddingGemma's task prefixes), `qwen3` (Qwen3-Embedding: an instruction on queries, plain passages) or `plain` (nothing added: BGE-M3 and most BERT-family models). Another value is ignored with a message. Every process that shares the vault needs the same value, and a change needs `clawmem embed --force`: vectors are stored under the model and the format, so a search or an embed under another format is refused. |
 | `CLAWMEM_EMBED_WAIT_SEC` | `120` | v0.43.5: how long `clawmem embed` waits for a self-hosted embedding server at start (URL set, no API key, `CLAWMEM_NO_LOCAL_MODELS=true`). Not ready in time → the embedding is skipped, exit 1. `embed --wait` overrides it. |
 | `CLAWMEM_EMBED_WAIT_INTERVAL_MS` | `5000` | v0.43.5: time between that wait's probes. |
 | `CLAWMEM_EMBED_PROBE_TIMEOUT_MS` | `15000` | v0.43.5: how long one probe of that wait may take. |
@@ -820,9 +823,9 @@ A surfaced note gets `access_count + 1` when a turn it was injected into names i
 | `CLAWMEM_JUDGE_NO_THINK` | `false` | **v0.29.0.** Append `/no_think` on the judge lane (only useful for a local Qwen-family judge on the `openai` lane). |
 | `CLAWMEM_JUDGE_STRUCTURED` | lane-specific | **v0.29.0.** Schema-constrained judge output. Default `false` on `openai` (endpoint support varies), `true` on `anthropic`/`claude-cli`. Set explicitly to override. |
 | `CLAWMEM_DEDUCTION_PROVIDER` | `default` | **v0.44.0.** The model that writes the background workers' deductions: `default` (the LLM behind `CLAWMEM_LLM_URL`; the stock model mostly copies single notes), `claude-cli`, `anthropic`, `openai`, or `off`. With `_MODEL` (default `claude-haiku-5-5` on the two Claude routes), `_URL` and `_API_KEY`. Data-egress note: the writer receives the notes. [Guide](docs/guides/inference-services.md#deduction-writer). |
-| `CLAWMEM_RERANK_URL` | `http://localhost:8090` | Reranker server URL. Without it, falls to `node-llama-cpp` (if allowed). The server must expose `/v1/rerank` (llama-server `--reranking`, oMLX, vLLM, TEI); Ollama has none, and a non-2xx reply is now logged once. |
-| `CLAWMEM_RERANK_MODEL` | (none) | Model name sent in rerank requests. Required by multi-model servers (oMLX, vLLM routers, Jina-compatible gateways); single-model llama-server ignores it. Also part of the rerank cache namespace. |
-| `CLAWMEM_RERANK_DISCRIM_MARGIN` | `0.25` | Per-pair margin `clawmem rerank-health` / `doctor` require between a relevant doc and a hard negative (a number in (0, 1)). The default is calibrated to zerank-2; rerankers that saturate scores toward 0/1 (Qwen3-Reranker, bge-reranker) rank correctly but can land at 0.14 and be flagged degenerate, which also turns the rerank score cache off. Lower it (e.g. `0.1`) for those; inverted, constant and collapsed rerankers still fail. |
+| `CLAWMEM_RERANK_URL` | `http://localhost:8090` | Reranker server: the server root (a pasted `…/v1/rerank` or `…/v1` ending is dropped, v0.47.0). It must serve `/v1/rerank`; Ollama does not. Without it, falls to `node-llama-cpp` (if allowed). |
+| `CLAWMEM_RERANK_MODEL` | (none) | **v0.47.0.** The model name sent with each rerank request, for a server that holds several models (vLLM, oMLX, Jina-compatible gateways). A llama-server with one model ignores it. The rerank score cache is kept per model: run `clawmem rerank-health` once after setting or changing it, or scores are not cached. |
+| `CLAWMEM_RERANK_DISCRIM_MARGIN` | `0.25` | **v0.47.0.** How far apart `clawmem rerank-health` and `clawmem doctor` want the scores of a relevant and a wrong document, from 0.05 up to (not including) 1; another value is ignored with a message. The default was measured on zerank-2. Rerankers that push scores toward 0 and 1 (Qwen3-Reranker, bge-reranker) can order a pair correctly at a margin of 0.14, fail the check, and lose the rerank score cache. Try `0.1` for those. A reranker that inverts the pair or gives every text the same score still fails. |
 | `CLAWMEM_RERANK_API_KEY` | (none) | Bearer token for an authenticated remote reranker endpoint. Independent of the embed and LLM keys. |
 | `CLAWMEM_NO_LOCAL_MODELS` | `false` | Block `node-llama-cpp` from auto-downloading GGUF models. Set `true` for remote-only setups where you want fail-fast on unreachable endpoints. Since v0.43.5 `clawmem embed` first waits for a self-hosted embedding server under this setting (`CLAWMEM_EMBED_WAIT_SEC`). |
 | `CLAWMEM_MCP_DIRECT_TUNED_WEIGHTS` | (superseded) | **No effect since v0.22.0** — the direct-pipeline eval this knob was gated on measured tuned weights at 1/19 hit@1; the direct vector routes rank by raw cosine instead. Still parsed for backward compatibility; setting it logs a once-per-process warning. |

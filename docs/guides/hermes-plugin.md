@@ -10,11 +10,9 @@ Hermes scans two directories for memory provider plugins (since Hermes #10529, i
 2. **Bundled plugins** at `hermes-agent/plugins/memory/<name>/` — always supported. Bundled-first precedence on name collisions.
 
 ```bash
-# Recommended — one command, links $HERMES_HOME/plugins/clawmem to this install's src/hermes, so every later
-# ClawMem upgrade (npm/bun global or source checkout) reaches Hermes on its next restart with no copy step.
-# An existing copied install is moved aside (clawmem.bak-<timestamp>), never deleted.
-clawmem setup hermes            # --copy for a copied install, --remove to uninstall, --hermes-home DIR to override
-# `clawmem doctor` reports a stale copied plugin or a broken link.
+# Recommended (v0.47.0): links $HERMES_HOME/plugins/clawmem to this install's src/hermes, so a later ClawMem upgrade
+# reaches Hermes on its next restart, with nothing to copy.
+clawmem setup hermes            # --copy: copy instead of link · --remove: uninstall · --hermes-home DIR: another home
 
 # Manual equivalent — user-plugin path. Copies the directory's CONTENTS, so the same command installs and upgrades
 # (`cp -r src/hermes <existing dir>` would nest a hermes/ inside it and leave the old plugin running).
@@ -28,6 +26,8 @@ ln -s /path/to/ClawMem/src/hermes "${HERMES_HOME:-$HOME/.hermes}/plugins/clawmem
 mkdir -p /path/to/hermes-agent/plugins/memory/clawmem
 cp -r /path/to/ClawMem/src/hermes/. /path/to/hermes-agent/plugins/memory/clawmem/
 ```
+
+`clawmem setup hermes` never deletes a copied plugin. Before linking, before a new copy and on `--remove` it moves the old one to `$HERMES_HOME/clawmem-plugin.bak-<time>`; delete that folder yourself when you no longer need it. It stays out of `plugins/`, where Hermes would list it as a second provider. `clawmem doctor` reports a copied plugin that differs from the installed ClawMem, a broken link, and a link to another ClawMem. The link points into the install, so a move of the install (another Node version under nvm, for example) breaks it: run the command again.
 
 Discovery is heuristic — Hermes looks for `register_memory_provider` or `MemoryProvider` substrings in `__init__.py`. Both are present in `src/hermes/__init__.py`, so the plugin is discovered correctly under either path.
 

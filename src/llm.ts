@@ -39,12 +39,29 @@ import { timeoutSignal, type MonoDeadline, epochNow, epochMs, monoNow, deadlineA
  *   gemma (default) — EmbeddingGemma task prefixes (`task: search result | query: …`, `title: … | text: …`)
  *   qwen3          — Qwen3-Embedding: instruction on the query side only, raw passage text
  *   plain          — no wrapping (BGE-M3, most BERT-family models)
- * Changing it changes the vector geometry: run `clawmem embed --force` afterwards.
+ * Changing it changes the vector geometry: run `clawmem embed --force` afterwards. The format is part of the model
+ * name a vector is stored under (`embedModelIdentity`), so a vault built with another format is refused, not mixed.
  */
 export type EmbedFormat = "gemma" | "qwen3" | "plain";
 export function embedFormat(): EmbedFormat {
   const v = (process.env.CLAWMEM_EMBED_FORMAT || "").trim().toLowerCase();
-  return v === "qwen3" || v === "plain" ? v : "gemma";
+  if (v === "qwen3" || v === "plain") return v;
+  if (v !== "" && v !== "gemma" && !embedFormatWarned) {
+    embedFormatWarned = true;
+    console.error(`[clawmem] ignoring CLAWMEM_EMBED_FORMAT=${JSON.stringify(v)} (need gemma, qwen3 or plain); using gemma`);
+  }
+  return "gemma";
+}
+let embedFormatWarned = false;
+
+/**
+ * The name a vector is stored, compared and calibrated under: the model that answered, plus the prompt format when it
+ * is not the default. Two formats of one model are two vector spaces, so every check that refuses another model
+ * (search, `embed`, doctor, the geometry canary's baseline) refuses another format too.
+ */
+export function embedModelIdentity(model: string): string {
+  const format = embedFormat();
+  return format === "gemma" ? model : `${model} (format ${format})`;
 }
 const QWEN3_QUERY_INSTRUCTION = "Given a search query, retrieve relevant notes and passages that answer the query";
 
@@ -54,7 +71,7 @@ const QWEN3_QUERY_INSTRUCTION = "Given a search query, retrieve relevant notes a
  */
 export function formatQueryForEmbedding(query: string): string {
   switch (embedFormat()) {
-    case "qwen3": return `Instruct: ${QWEN3_QUERY_INSTRUCTION}\nQuery: ${query}`;
+    case "qwen3": return `Instruct: ${QWEN3_QUERY_INSTRUCTION}\nQuery:${query}`; // no space: the model card's template
     case "plain": return query;
     default: return `task: search result | query: ${query}`;
   }
@@ -199,6 +216,11 @@ export type EmbedOptions = {
    * and retry sleeps keep running; the signal actually CANCELS them.
    */
   signal?: AbortSignal;
+  /**
+   * Limits the request to the remote server only. Unlike `signal` it does not rule out the in-process model: a server
+   * that is not there is still replaced where that is allowed, and that model may take the time it needs to load.
+   */
+  remoteSignal?: AbortSignal;
   /**
    * v0.43.7 (BACKLOG 82.2): what this vector is for — a fragment's `hash_seq`, a probe name, or `query`. It is
    * carried by the typed error when the endpoint's reply is refused.
@@ -408,6 +430,7 @@ export function parseEmbedEnvelope(
     if (startsWithMark(env.model)) throw new EmbedEnvelopeError("the reply's `model` name starts with a byte-order mark", ctx());
     model = env.model;
   }
+  model = embedModelIdentity(model);
   const results: (EmbeddingResult | undefined)[] = new Array(count).fill(undefined);
   for (let pos = 0; pos < env.data.length; pos++) {
     const item = env.data[pos] as { embedding?: unknown; index?: unknown } | null;
@@ -1062,7 +1085,7 @@ export class LlamaCpp implements LLM {
     // Remote server or cloud API — preferred path
     if (this.remoteEmbedUrl && !this.isRemoteEmbedDown()) {
       const extraParams = this.getCloudEmbedParams(!!options.isQuery);
-      const result = await this.embedRemote(text, extraParams, undefined, options.signal, options.context);
+      const result = await this.embedRemote(text, extraParams, undefined, options.signal ?? options.remoteSignal, options.context);
       if (result) return result;
       // Cloud providers don't fall back — if API key is set, the user chose cloud
       if (this.isCloudEmbedding()) return null;
@@ -1139,7 +1162,7 @@ export class LlamaCpp implements LLM {
       const embedding = await context.getEmbeddingFor(safeText);
       return {
         embedding: storableVector(localVector(embedding.vector), { context: vectorContext }),
-        model: this.embedModelUri,
+        model: embedModelIdentity(this.embedModelUri),
       };
     } catch (error) {
       if (isRefusedEmbedResponse(error)) throw error; // v0.43.7 (82.2): a refused vector is never "no response"
@@ -1158,7 +1181,7 @@ export class LlamaCpp implements LLM {
           const safeText = this.truncateForLocalEmbed(texts[i]!);
           const embedding = await context.getEmbeddingFor(safeText);
           const vector = storableVector(localVector(embedding.vector), { context: contexts?.[i] ?? UNSPECIFIED_EMBED_CONTEXT, index: i });
-          results.push({ embedding: vector, model: this.embedModelUri });
+          results.push({ embedding: vector, model: embedModelIdentity(this.embedModelUri) });
         } catch (err) {
           if (isRefusedEmbedResponse(err)) throw err; // v0.43.7 (82.2): one refused item refuses the batch
           console.error("[embed] Local batch embedding error:", err);

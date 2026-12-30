@@ -140,6 +140,7 @@ clawmem setup openclaw --gateway-user <name>  # System-service installs: verify 
 clawmem setup openclaw --link            # Load-path mode: delegates `openclaw plugins install -l` when CLI is on PATH (records source in plugins.load.paths — NOT a filesystem symlink). In CLI-absent fallback, creates a real symlink (note: OpenClaw v2026.4.11+ discovery skips fallback symlinks).
 clawmem setup openclaw --remove          # Uninstall. Tries `openclaw plugins uninstall clawmem --force` first; falls back to manual cleanup at the resolved extensions path for legacy unmanaged installs.
 clawmem setup openclaw --help            # Print full flag + env-var reference (v0.10.4+).
+clawmem setup hermes [--copy | --remove] [--hermes-home <dir>]  # Link (default) or copy the Hermes plugin into $HERMES_HOME/plugins/clawmem; --remove uninstalls. A copied plugin is moved to $HERMES_HOME/clawmem-plugin.bak-<time>, never deleted (v0.47.0).
 clawmem setup curator                    # Install curator agent
 ```
 

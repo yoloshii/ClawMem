@@ -24,9 +24,9 @@
 import { markRefusedQuery } from "./vector-fault-provenance.ts";
 import type { Store, SearchResult, VecSearchDetailedResult } from "./store.ts";
 import { notLegacyArtifactSql } from "./compaction-state.ts";
-import { DEFAULT_EMBED_MODEL, rethrowIfFatalVectorError } from "./store.ts";
+import { DEFAULT_EMBED_MODEL, rethrowIfFatalVectorError, assertQueryEmbedModelConsistent, warnOnceOnVectorModelMismatch } from "./store.ts";
 import { isRefusedEmbedResponse, storableVector } from "./vector-guard.ts";
-import type { LLM } from "./llm.ts";
+import { embedFormat, formatQueryForEmbedding, type LLM } from "./llm.ts";
 import { classifyIntent, extractTemporalConstraint, type IntentType, type IntentResult } from "./intent.ts";
 import { reciprocalRankFusion, toRanked, attachRrfScores, type RankedResult } from "./search-utils.ts";
 import { adaptiveTraversal, mergeTraversalResults, mpfpTraversal, type CandidateEligibility } from "./graph-traversal.ts";
@@ -438,14 +438,20 @@ export async function runCausalRetrieval(
   if ((stages.traversal || stages.mpfp) && (intent === "WHY" || intent === "ENTITY")) {
     let anchorEmbeddingResult: Awaited<ReturnType<LLM["embed"]>> = null;
     try {
-      const reply = await llm.embed(query);
+      // The default format sends the bare query here, as every release did; a format that was chosen is applied.
+      const reply = await llm.embed(embedFormat() === "gemma" ? query : formatQueryForEmbedding(query));
       // Judged here too, as the store's embedding path does: an LLM that is not LlamaCpp (an injected one) did not
       // validate its reply, and a malformed QUERY vector must be refused — and marked — not traversed with.
-      anchorEmbeddingResult = reply?.embedding ? { ...reply, embedding: storableVector(reply.embedding, { context: "query" }) } : reply;
+      const usable = reply?.embedding ? { ...reply, embedding: storableVector(reply.embedding, { context: "query" }) } : reply;
+      // A vector of another model or prompt format than the vault's says nothing about its documents. The anchor search
+      // refuses it; this leg asks again by itself, so it checks for itself.
+      if (usable) assertQueryEmbedModelConsistent(store.db, usable.model);
+      anchorEmbeddingResult = usable;
     } catch (e) {
       /* embedding service down — graph legs skipped, fused anchors retained */
       // v0.43.7 (82.2 D4): a REFUSED query vector skips the graph legs the same way, and is MARKED — before,
       // nothing said that the expansion did not run.
+      warnOnceOnVectorModelMismatch(e);
       if (isRefusedEmbedResponse(e)) degraded.push(markRefusedQuery<CausalDegradedLeg>({ leg: "causal:graph", reason: "vector-fault" }));
     }
     if (anchorEmbeddingResult) {

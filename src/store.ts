@@ -19,6 +19,7 @@ import { freshStamp, hasStopStamps, installStopPipelineSchema, stampAssign, stam
 import { reconcileRestoredSessionDocs } from "./stop-session-docs.ts";
 import { Database } from "bun:sqlite";
 import { openDatabase } from "./sqlite-guard.ts";
+import { displayEndpoint, displayModel } from "./endpoint-env.ts";
 import { healthFaultsFor, loadVectorHealth } from "./vector-health-verdict.ts";
 import { normalizedContent, refuseLeadingMark, stripLeadingMarks } from "./text-policy.ts";
 import { parseSelectorList, refuseMarkedSelector, trimAsciiSpace } from "./selector.ts";
@@ -1466,10 +1467,19 @@ export class VecSchemaError extends FatalVectorError {
   }
 }
 
+/** Give an error its raw model names without listing them: a console prints an error's enumerable fields next to its
+ * message, and a URL recorded as a model name can hold credentials. */
+function hideFields(error: Error, fields: Record<string, unknown>): void {
+  for (const [name, value] of Object.entries(fields)) Object.defineProperty(error, name, { value, enumerable: false });
+}
+
 export class VecModelMismatchError extends FatalVectorError {
-  constructor(public readonly expectedModel: string, public readonly actualModel: string) {
-    super(`Embedding model changed mid-run: the vault is being built with "${expectedModel}" but the endpoint now returns "${actualModel}". Mixing different models in one vector space (even at the same dimension) makes cosine similarity meaningless. Run 'clawmem embed --force' to rebuild with the current model.`);
+  declare readonly expectedModel: string;
+  declare readonly actualModel: string;
+  constructor(expectedModel: string, actualModel: string) {
+    super(`Embedding model changed mid-run: the vault is being built with "${displayModel(expectedModel)}" but the endpoint now returns "${displayModel(actualModel)}". Mixing different models in one vector space (even at the same dimension) makes cosine similarity meaningless. Run 'clawmem embed --force' to rebuild with the current model.`);
     this.name = "VecModelMismatchError";
+    hideFields(this, { expectedModel, actualModel });
   }
 }
 
@@ -1481,9 +1491,12 @@ export class VecModelMismatchError extends FatalVectorError {
  * vectors is cosine-meaningless, so searchVec throws this rather than serving corrupted results.
  */
 export class VecReadModelMismatchError extends FatalVectorError {
-  constructor(public readonly storedModels: string[], public readonly activeModel: string) {
-    super(`Embedding model mismatch on the query path: the vault's vectors were embedded with ${storedModels.map(m => `"${m}"`).join(", ")} but the active embedding endpoint now returns "${activeModel}". At the same dimension the dimension guard cannot catch this, and matching the new model's query vector against the old model's stored vectors makes cosine similarity meaningless. Run 'clawmem embed --force' to rebuild the vault with the current model.`);
+  declare readonly storedModels: string[];
+  declare readonly activeModel: string;
+  constructor(storedModels: string[], activeModel: string) {
+    super(`Embedding model mismatch on the query path: the vault's vectors were embedded with ${storedModels.map(m => `"${displayModel(m)}"`).join(", ")} but the active embedding endpoint now returns "${displayModel(activeModel)}". At the same dimension the dimension guard cannot catch this, and matching the new model's query vector against the old model's stored vectors makes cosine similarity meaningless. Run 'clawmem embed --force' to rebuild the vault with the current model.`);
     this.name = "VecReadModelMismatchError";
+    hideFields(this, { storedModels, activeModel });
   }
 }
 
@@ -4318,7 +4331,7 @@ const verifiedQueryEmbedModels = new WeakMap<Database, { dataVersion: number; mo
  * other model's vectors still pollute the space. Throws VecReadModelMismatchError otherwise; no-ops
  * when the vault has no vectors yet.
  */
-function assertQueryEmbedModelConsistent(db: Database, endpointModel: string): void {
+export function assertQueryEmbedModelConsistent(db: Database, endpointModel: string): void {
   const dataVersion = (db.prepare("PRAGMA data_version").get() as { data_version: number }).data_version;
   const cached = verifiedQueryEmbedModels.get(db);
   if (cached && cached.dataVersion === dataVersion && cached.model === endpointModel) return;
@@ -5973,6 +5986,16 @@ export function rerankProviderNamespace(kind: "remote" | "local", model: string,
 }
 
 /**
+ * What a rerank provider's identity is recorded under: the endpoint, plus the model the requests name when
+ * `CLAWMEM_RERANK_MODEL` is set (one multi-model server is then several providers). The health check that records or
+ * revokes an identity and the lookup that reads it must both use this key.
+ */
+export function rerankEndpointKey(url: string): string {
+  const servedModel = Bun.env.CLAWMEM_RERANK_MODEL?.trim();
+  return servedModel ? `${url}#model=${servedModel}` : url;
+}
+
+/**
  * The provider identity STATE of an endpoint — a cache namespace when one
  * exists, and otherwise a token naming WHY there is none (codex turn-36 SPEC
  * finding 1). `null` was previously overloaded as "identity irrelevant", but
@@ -5987,8 +6010,7 @@ export function rerankIdentityState(kind: "remote" | "local", model: string, db?
     const ns = `local:${model}#score-rev${LOCAL_RERANK_SCORE_REV}`;
     return { namespace: ns, token: ns };
   }
-  const servedModel = Bun.env.CLAWMEM_RERANK_MODEL?.trim();
-  const url = (Bun.env.CLAWMEM_RERANK_URL?.trim() || "unset") + (servedModel ? `#model=${servedModel}` : "");
+  const url = rerankEndpointKey(Bun.env.CLAWMEM_RERANK_URL?.trim() || "unset");
   if (!db) return { namespace: null, token: `no-db:${url}` };
   // ONE SNAPSHOT (codex turn-38): generation, tombstone and fingerprint are
   // read by a SINGLE query. Reading them separately left a window in which a
@@ -6248,19 +6270,19 @@ export class RerankMalformedResponseError extends Error {
 
 const _rerankHttpWarned = new Set<string>();
 /**
- * Name a non-2xx reranker reply once per process instead of falling back silently. A 404/405 almost
- * always means the server has no rerank route at all — Ollama, for one, serves no /v1/rerank.
+ * Name a non-2xx reranker reply once per process instead of dropping it silently. A 405 means the server has no
+ * rerank route at all (Ollama serves no /v1/rerank); a 404 means that or a model name the server does not know.
  */
 function warnRerankHttpOnce(url: string, status: number): void {
   const key = `${url}#${status}`;
   if (_rerankHttpWarned.has(key)) return;
   _rerankHttpWarned.add(key);
   const hint = status === 404 || status === 405
-    ? " — this server has no rerank route (Ollama serves none); point CLAWMEM_RERANK_URL at llama-server --reranking, oMLX, vLLM or TEI"
+    ? " — the server has no rerank route there (Ollama serves none; use llama-server --reranking, oMLX, vLLM or a Jina-compatible gateway), or it does not know the model CLAWMEM_RERANK_MODEL names"
     : status === 400 || status === 422
       ? " — the server rejected the request; a multi-model server needs CLAWMEM_RERANK_MODEL"
       : "";
-  console.error(`[clawmem] reranker ${url}/v1/rerank answered HTTP ${status}${hint}; falling back to the local reranker`);
+  console.error(`[clawmem] reranker ${displayEndpoint(url)}/v1/rerank answered HTTP ${status}${hint}`);
 }
 
 export async function rerank(query: string, documents: { file: string; text: string }[], model: string = DEFAULT_RERANK_MODEL, db: Database, intent?: string, options?: RerankProbeOptions): Promise<{ file: string; score: number }[]> {
@@ -6364,7 +6386,7 @@ export async function rerank(query: string, documents: { file: string; text: str
   if (uncachedDocs.length > 0) {
     const rerankUrl = Bun.env.CLAWMEM_RERANK_URL;
     const rerankApiKey = Bun.env.CLAWMEM_RERANK_API_KEY;
-    // Multi-model servers (oMLX, vLLM, TEI routers, Jina-compatible gateways) need the model named
+    // Multi-model servers (oMLX, vLLM routers, Jina-compatible gateways) need the model named
     // in the request; single-model llama-server ignores the field.
     const rerankModelName = Bun.env.CLAWMEM_RERANK_MODEL?.trim();
     let scored = false;

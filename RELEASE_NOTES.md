@@ -4,6 +4,30 @@ For upgrade instructions (migration steps, opt-in features, verification command
 
 ---
 
+## v0.47.0 — settings for other embedding and rerank servers; `clawmem setup hermes`
+
+Five contributions by [Arvin7liu](https://github.com/Arvin7liu) (#33 to #37).
+
+- **Pasted endpoint URLs work (#33).** `CLAWMEM_EMBED_URL` and `CLAWMEM_RERANK_URL` accept a URL that ends in `/v1`,
+  `/v1/embeddings` or `/v1/rerank`. Before, ClawMem appended its own path to it, every request answered 404, and documents
+  stayed without vectors while each index run reported success.
+- **`clawmem doctor` tests the embedding server (#33)** with one request, the one `clawmem embed` waits on at start. It names a
+  wrong path, another service on the port and an unknown model. It prints no credentials from a URL.
+- **`CLAWMEM_EMBED_FORMAT` (#36)** picks the prompt format for the embedding model: `gemma` (default), `qwen3` or `plain`. Until
+  now every model got EmbeddingGemma's prefixes. Vectors are stored under the model and its format, so a vault built with one
+  format is not searched with another; a change needs `clawmem embed --force`.
+- **`CLAWMEM_RERANK_MODEL` (#34)** names the model in rerank requests, for servers that hold several. The score cache and its
+  health check are kept per model. A reranker reply other than 2xx is now named once per process instead of being dropped.
+- **`CLAWMEM_RERANK_DISCRIM_MARGIN` (#37)** lowers the margin the reranker health check asks for, from 0.25 down to 0.05. The
+  default was measured on zerank-2, and rerankers such as Qwen3-Reranker can fail it while they order documents correctly.
+- **`clawmem setup hermes` (#35)** links the Hermes plugin to the installed ClawMem, so an upgrade needs no copy. `--copy`,
+  `--remove` and `--hermes-home` are there too. A copied plugin is moved out of Hermes's plugin folder, never deleted.
+  `clawmem doctor` reports a copy that differs from the installed version and a broken link.
+
+What to check when upgrading: [upgrading guide](docs/guides/upgrading.md).
+
+---
+
 ## v0.46.1 — linking a new note stalls the watcher for seconds, not a minute; one missing vector no longer empties a filtered search
 
 ### Filtered vector search survives a missing vector

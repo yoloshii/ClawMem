@@ -19,6 +19,7 @@ Three services — **embedding**, **LLM** (query expansion / intent / A-MEM / St
 - Most zerank-2 **GGUFs are inert** — llama.cpp's standard converter drops the score head → ranking silently collapses to RRF. Serve the validated **Q8_0 GGUF that carries the head** (`seamon67/Zerank-2-GGUF`, see [inference services](docs/guides/inference-services.md)) or the bf16 **seq-cls sidecar**; verify with `clawmem rerank-health` (liveness ≠ correctness).
 - **A squatted port answers HTTP but serves nothing** — an unrelated service on 8088/8089 used to disable enrichment silently forever. Since v0.37.0 persistent HTTP errors trip the 60s cooldown (405/501 instantly, other non-2xx after 3 consecutive) so the fallback engages, and `clawmem doctor` shape-probes `CLAWMEM_LLM_URL` with a real completion.
 - `-ub` must equal `-b` for embedding/reranking (non-causal attention) or `llama-server` asserts.
+- A model other than EmbeddingGemma usually wants its own prompt format: `CLAWMEM_EMBED_FORMAT=qwen3|plain` (v0.47.0), the same in every process, then `clawmem embed --force`.
 - Changing embedding dimensions → `clawmem embed --force` (full re-embed).
 - Changing the embedding **model** (even at the same dimension) → `clawmem embed --force`; querying otherwise now throws `VecReadModelMismatchError` instead of serving cosine-meaningless results (v0.18.0).
 - `CLAWMEM_NO_LOCAL_MODELS=true` to fail fast instead of silent CPU fallback.
@@ -223,7 +224,7 @@ Maintenance agent for Tier-3 work the main agent neglects. Install: `clawmem set
 
 - **Claude Code** — `clawmem setup hooks && clawmem setup mcp`. Hooks = 90% auto; 33 MCP tools = 10%.
 - **OpenClaw** — native memory plugin (`kind: memory`, v0.10.0+): `clawmem setup openclaw`. → [docs/guides/openclaw-plugin.md](docs/guides/openclaw-plugin.md).
-- **Hermes** — `MemoryProvider` plugin: copy the contents of `src/hermes/` into `$HERMES_HOME/plugins/clawmem/` (`cp -r src/hermes/. …/clawmem/`; again at every upgrade). → [docs/guides/hermes-plugin.md](docs/guides/hermes-plugin.md).
+- **Hermes** — `MemoryProvider` plugin: `clawmem setup hermes` links it into `$HERMES_HOME/plugins/clawmem` (v0.47.0; an upgrade then needs no copy). → [docs/guides/hermes-plugin.md](docs/guides/hermes-plugin.md).
 - **REST API** — `clawmem serve [--port 7438]`; every request needs `Authorization: Bearer <token>` (`clawmem serve-token` prints it; v0.42.0) and every POST a JSON body. → [docs/reference/rest-api.md](docs/reference/rest-api.md).
 
 All integrations share the same SQLite vault — decisions captured in one runtime surface in the others.

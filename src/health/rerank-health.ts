@@ -17,7 +17,7 @@
 import { readFileSync } from "fs";
 import { createHash } from "crypto";
 import { join } from "path";
-import { DEFAULT_RERANK_MODEL, RerankCoverageError, RerankMalformedResponseError, writeRerankProviderFingerprint, revokeRerankProviderFingerprint, type Store } from "../store.ts";
+import { DEFAULT_RERANK_MODEL, RerankCoverageError, RerankMalformedResponseError, writeRerankProviderFingerprint, revokeRerankProviderFingerprint, rerankEndpointKey, type Store } from "../store.ts";
 import type { Database } from "bun:sqlite";
 import { duration } from "../clock.ts";
 
@@ -29,9 +29,12 @@ import { duration } from "../clock.ts";
 // 2.5x below the live min margin (0.64) so healthy never trips, far above the degenerate ~0.
 export const RERANK_CALIB_FLOOR = 0.05; // band: best relevant-doc score across pairs must clear this
 export const RERANK_DISCRIM_MARGIN = 0.25; // per-pair: score(relevant) - score(hardNegative) >= this
+// The lowest margin the environment may set. Below it the check would pass a reranker that hardly separates the pair
+// (the per-request guard rejects a spread under the same 0.05).
+export const RERANK_DISCRIM_MARGIN_MIN = 0.05;
 
 /**
- * Per-pair margin actually applied by the probe: `CLAWMEM_RERANK_DISCRIM_MARGIN` (a number in (0, 1)) or
+ * Per-pair margin actually applied by the probe: `CLAWMEM_RERANK_DISCRIM_MARGIN` (a number from 0.05 up to, not including, 1) or
  * the zerank-2 default above. The default is calibrated to zerank-2's spread; rerankers that saturate
  * scores toward the ends (Qwen3-Reranker, bge-reranker) rank correctly but can land a hard negative at
  * 0.86 beside a relevant doc at 1.00 — a margin of 0.14 that is still a correct ordering. A lower margin
@@ -42,8 +45,8 @@ export function rerankDiscrimMargin(raw: string | undefined = Bun.env.CLAWMEM_RE
   const t = raw?.trim();
   if (!t) return RERANK_DISCRIM_MARGIN;
   const v = Number(t);
-  if (Number.isFinite(v) && v > 0 && v < 1) return v;
-  console.error(`[clawmem] ignoring CLAWMEM_RERANK_DISCRIM_MARGIN=${JSON.stringify(t)} (need a number in (0, 1)); using ${RERANK_DISCRIM_MARGIN}`);
+  if (Number.isFinite(v) && v >= RERANK_DISCRIM_MARGIN_MIN && v < 1) return v;
+  console.error(`[clawmem] ignoring CLAWMEM_RERANK_DISCRIM_MARGIN=${JSON.stringify(t)} (need a number from ${RERANK_DISCRIM_MARGIN_MIN} up to, not including, 1); using ${RERANK_DISCRIM_MARGIN}`);
   return RERANK_DISCRIM_MARGIN;
 }
 /**
@@ -189,11 +192,11 @@ export async function runRerankHealthWorkflow(
   const health = await probeConfiguredRerankHealth(store, { ...opts, rerankUrl: url });
   if (!url) return { health, attested: null, revoked: false, revokeError: null };
   if (health.ok && health.fingerprint) {
-    writeRerankProviderFingerprint(store.db, url, health.fingerprint);
+    writeRerankProviderFingerprint(store.db, rerankEndpointKey(url), health.fingerprint);
     return { health, attested: health.fingerprint, revoked: false, revokeError: null };
   }
   try {
-    revokeRerankProviderFingerprint(store.db, url);
+    revokeRerankProviderFingerprint(store.db, rerankEndpointKey(url));
     return { health, attested: null, revoked: true, revokeError: null };
   } catch (e) {
     return { health, attested: null, revoked: false, revokeError: (e as Error).message };

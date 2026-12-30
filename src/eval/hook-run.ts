@@ -463,6 +463,7 @@ export async function probeRerankFingerprint(url: string | undefined): Promise<s
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
+        ...(process.env.CLAWMEM_RERANK_MODEL?.trim() ? { model: process.env.CLAWMEM_RERANK_MODEL.trim() } : {}),
         query: "clawmem topology probe: retrieval ranking identity",
         documents: [
           "clawmem topology probe document about retrieval ranking identity",

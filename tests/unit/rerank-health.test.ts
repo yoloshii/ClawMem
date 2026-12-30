@@ -2,11 +2,11 @@
 // catch are the exact ones that shipped before: a reranker returning HTTP 200 + finite positive
 // ~1e-11 scores that passed liveness yet silently collapsed ranking to RRF, and partial endpoint
 // output that zero-fills into a false-pass. See RERANKER-HEALTH-GUARD-DESIGN.md.
-import { test, expect, describe, afterEach, beforeEach } from "bun:test";
+import { test, expect, describe, afterEach, beforeEach, spyOn } from "bun:test";
 import { monoNow, deadlineAfter, duration } from "../../src/clock.ts";
 import { createStore, RerankCoverageError, RerankMalformedResponseError, rerankCacheKey, rerankTextHash, rerankTransmittedText, rerankProviderNamespace, writeRerankProviderFingerprint, revokeRerankProviderFingerprint, isRerankProviderRevoked, readRerankProviderFingerprint, rerankIdentityState, _setRerankStateReadHook, RERANK_PROVIDER_ATTESTATION_TTL_MS } from "../../src/store.ts";
 import { blendRerank, RERANK_DEGENERATE_FLOOR } from "../../src/search-utils.ts";
-import { probeRerankHealth, assessRerankDegeneracy, RERANK_CALIB_FLOOR, RERANK_DISCRIM_MARGIN, RERANK_REQUEST_SPREAD_FLOOR, rerankDiscrimMargin, type GoldenTriple } from "../../src/health/rerank-health.ts";
+import { probeRerankHealth, assessRerankDegeneracy, RERANK_CALIB_FLOOR, RERANK_DISCRIM_MARGIN, RERANK_DISCRIM_MARGIN_MIN, RERANK_REQUEST_SPREAD_FLOOR, rerankDiscrimMargin, type GoldenTriple } from "../../src/health/rerank-health.ts";
 
 /**
  * A store whose configured rerank endpoint is already ATTESTED. Remote
@@ -361,7 +361,9 @@ describe("probeRerankHealth", () => {
     expect(rerankDiscrimMargin(undefined)).toBe(RERANK_DISCRIM_MARGIN);
     expect(rerankDiscrimMargin("")).toBe(RERANK_DISCRIM_MARGIN);
     expect(rerankDiscrimMargin("0.1")).toBe(0.1);
-    for (const bad of ["abc", "0", "-0.2", "1", "2", "NaN"]) expect(rerankDiscrimMargin(bad)).toBe(RERANK_DISCRIM_MARGIN);
+    expect(rerankDiscrimMargin("0.05")).toBe(RERANK_DISCRIM_MARGIN_MIN);
+    // A margin near zero would switch the check off.
+    for (const bad of ["abc", "0", "1e-9", "0.049", "-0.2", "1", "2", "NaN"]) expect(rerankDiscrimMargin(bad)).toBe(RERANK_DISCRIM_MARGIN);
   });
 
   test("CLAWMEM_RERANK_DISCRIM_MARGIN: a saturating-but-correct reranker (1.0 vs 0.86) passes at 0.1, fails at the default", async () => {
@@ -1037,6 +1039,71 @@ describe("rerank cache key: provider identity (codex turn-29 SPEC-4)", () => {
     const stale = new Date(Date.now() - RERANK_PROVIDER_ATTESTATION_TTL_MS - 60_000).toISOString();
     store.db.prepare(`UPDATE vault_flags SET updated_at = ? WHERE flag = ?`).run(stale, `rerank_provider:${url}`);
     expect(rerankProviderNamespace("remote", "m", store.db)).toBeNull(); // expiry is universal
+  });
+
+  test("CLAWMEM_RERANK_MODEL: the request names it, a health check turns the cache on under it, and another model has its own", async () => {
+    const { runRerankHealthWorkflow } = await import("../../src/health/rerank-health.ts");
+    const url = "http://rerank-a.test:8090";
+    const savedModel = process.env.CLAWMEM_RERANK_MODEL;
+    const bodies: Record<string, unknown>[] = [];
+    try {
+      process.env.CLAWMEM_RERANK_URL = url;
+      process.env.CLAWMEM_RERANK_MODEL = "model-a";
+      globalThis.fetch = (async (_u: string, init: { body: string }) => {
+        const body = JSON.parse(init.body) as { documents: string[] };
+        bodies.push(body);
+        return Response.json({ results: body.documents.map((d, index) => ({ index, relevance_score: d.startsWith("r") ? 0.9 : 0.1 })) });
+      }) as never;
+      const store = createStore(":memory:");
+      const triples = [{ query: "q", relevant: "r", hardNegative: "n" }] as never;
+      const outcome = await runRerankHealthWorkflow(store, { triples });
+      expect(outcome.attested).not.toBeNull();
+      expect(bodies[0]!.model).toBe("model-a");
+      const nsA = rerankProviderNamespace("remote", "m", store.db);
+      expect(nsA).toContain(outcome.attested!); // recorded and read under one key
+
+      const doc = [{ file: "f", text: "r text" }];
+      await store.rerank("q2", doc, "m");
+      const calls = bodies.length;
+      await store.rerank("q2", doc, "m");
+      expect(bodies.length).toBe(calls); // cached
+
+      process.env.CLAWMEM_RERANK_MODEL = "model-b";
+      expect(rerankProviderNamespace("remote", "m", store.db)).toBeNull(); // never checked
+      await store.rerank("q2", doc, "m");
+      expect(bodies.length).toBe(calls + 1);
+      expect(bodies.at(-1)!.model).toBe("model-b");
+
+      process.env.CLAWMEM_RERANK_MODEL = "model-a"; // a failed check revokes what the healthy one recorded
+      globalThis.fetch = (async () => new Response("no", { status: 500 })) as never;
+      expect((await runRerankHealthWorkflow(store, { triples })).revoked).toBe(true);
+      expect(rerankProviderNamespace("remote", "m", store.db)).toBeNull();
+
+      delete process.env.CLAWMEM_RERANK_MODEL;
+      globalThis.fetch = (async (_u: string, init: { body: string }) => { bodies.push(JSON.parse(init.body)); return Response.json({ results: [{ index: 0, relevance_score: 0.5 }] }); }) as never;
+      await store.rerank("q3", doc, "m");
+      expect("model" in bodies.at(-1)!).toBe(false); // unset: the request is as before
+    } finally {
+      if (savedModel === undefined) delete process.env.CLAWMEM_RERANK_MODEL; else process.env.CLAWMEM_RERANK_MODEL = savedModel;
+    }
+  });
+
+  test("a non-2xx reranker reply is named once, without the URL's credentials", async () => {
+    process.env.CLAWMEM_RERANK_URL = "http://me:s3cret@rerank-404.test:8090";
+    globalThis.fetch = (async () => new Response("no", { status: 404 })) as never;
+    const said: string[] = [];
+    const spy = spyOn(console, "error").mockImplementation((m: unknown) => { said.push(String(m)); });
+    try {
+      const store = createStore(":memory:");
+      for (let i = 0; i < 2; i++) {
+        await store.rerank("q", [{ file: "f", text: "t" }], "m", undefined, { requireRemote: true, noCache: true } as never);
+      }
+    } finally { spy.mockRestore(); }
+    const named = said.filter(s => s.includes("answered HTTP 404"));
+    expect(named.length).toBe(1);
+    expect(named[0]).toContain("http://rerank-404.test:8090/v1/rerank");
+    expect(named[0]).not.toContain("s3cret");
+    expect(named[0]).not.toContain("local reranker"); // this caller forbids it
   });
 
   test("the COMMAND and CHECK workflows the CLI delegates to enforce remote-only and attest/revoke (codex turn-35 F1)", async () => {

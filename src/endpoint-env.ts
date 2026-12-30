@@ -14,7 +14,8 @@ const ENDPOINT_SUFFIXES: Record<string, readonly string[]> = {
   CLAWMEM_RERANK_URL: ["/v1/rerank", "/v1"],
 };
 
-/** Strip trailing slashes and any of `suffixes` (repeatedly) so the result is the server root. */
+/** Strip trailing slashes and any of `suffixes`, repeatedly, so the result is the server root. Repeatedly, because the
+ * rewritten value is inherited by the ClawMem processes this one starts, and reading it again must change nothing. */
 export function normalizeEndpointRoot(url: string, suffixes: readonly string[]): string {
   let u = url.trim().replace(/\/+$/, "");
   let changed = true;
@@ -30,6 +31,26 @@ export function normalizeEndpointRoot(url: string, suffixes: readonly string[]):
   return u;
 }
 
+/**
+ * An endpoint URL as it may be printed: without the user, password or query a gateway URL can carry. A password typed
+ * without its escapes can hold `/`, `?`, `#` or `@`, so everything up to the LAST `@` goes, and a URL whose last `@` comes
+ * after a `?` or `#` (a password, or an address in the query: they look the same) is not shown.
+ */
+export function displayEndpoint(url: string): string {
+  const u = url.trim();
+  const scheme = /^[a-z][a-z0-9+.-]*:\/\//i.exec(u)?.[0] ?? "";
+  const rest = u.slice(scheme.length), at = rest.lastIndexOf("@"), query = rest.search(/[?#]/);
+  if (at !== -1 && query !== -1 && query < at) return `${scheme}(not shown: it holds an @ after a ? or #)`;
+  return scheme + rest.slice(at + 1).replace(/[?#].*$/, "");
+}
+
+/** A stored model name as it may be printed. A server that names no model has its URL recorded as the name. */
+export function displayModel(name: string): string {
+  if (!name.includes("://") && !name.includes("@")) return name;
+  const format = / \(format [a-z0-9]+\)$/.exec(name)?.[0] ?? "";
+  return displayEndpoint(name.slice(0, name.length - format.length)) + format;
+}
+
 /** Notes describing rewrites made by the last `normalizeEndpointEnv` call (surfaced by `clawmem doctor`). */
 export const endpointEnvNotes: string[] = [];
 
@@ -43,9 +64,11 @@ export function normalizeEndpointEnv(env: Record<string, string | undefined> = p
     const value = env[key];
     if (!value || !value.trim()) continue;
     const root = normalizeEndpointRoot(value, suffixes);
-    if (root !== value) {
+    // Only a pasted API path is cut. A URL that merely ends in a slash stays as it is: stored vectors (a server that names
+    // no model) and the rerank attestation are recorded under the URL, and another spelling would orphan them.
+    if (root !== value.trim().replace(/\/+$/, "")) {
       env[key] = root;
-      endpointEnvNotes.push(`${key}="${value}" was read as "${root}" (ClawMem appends ${suffixes[0]} itself)`);
+      endpointEnvNotes.push(`${key}="${displayEndpoint(value)}" was read as "${displayEndpoint(root)}" (ClawMem appends ${suffixes[0]} itself)`);
     }
   }
   return [...endpointEnvNotes];

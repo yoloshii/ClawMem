@@ -1,6 +1,6 @@
 # Upgrading ClawMem
 
-Guide for upgrading between released versions. Current: **v0.46.1**.
+Guide for upgrading between released versions. Current: **v0.47.0**.
 
 ClawMem upgrades are designed to be drop-in: pull the new version, restart any long-lived processes, and the SQLite schema auto-migrates on first open. This guide documents per-version specifics for upgrades that have additional considerations beyond the quick path below.
 
@@ -59,6 +59,24 @@ docker compose up -d reranker                      # /v1/rerank on :8090
 **Already on the sidecar?** It stays correct, and nothing requires a change. The Q8_0 GGUF frees about 3 GB of VRAM, is somewhat slower per document, and ranked like the sidecar in a side-by-side comparison ([measurements](inference-services.md#zerank-2-reranker-the-q8_0-gguf-or-the-bf16-sidecar)). To switch, stop the sidecar (`docker compose stop reranker`; its `unless-stopped` policy keeps it down across reboots), start the GGUF on `:8090`, and run `clawmem rerank-health`.
 
 `CLAWMEM_RERANK_URL` already points at `:8090`, so nothing else changes. **zembed-1** (embedding) and **qwen3-reranker-0.6B** (default reranker) are unaffected. See [`extras/rerankers/zerank-2-seq/`](../../extras/rerankers/zerank-2-seq/) for details. zerank-2 has been Apache-2.0 since 2026-07-24, so commercial use is allowed.
+
+---
+
+## v0.47.0: settings for other embedding and rerank servers, and `clawmem setup hermes`
+
+No schema change. With none of the new variables set, embedding, search and reranking send the same requests as before.
+
+- **`clawmem doctor` can report a new fault.** It now sends the embedding server one request. A server that answers anything
+  but an embedding is a fault, as is one that is not running when nothing can stand in for it
+  (`CLAWMEM_NO_LOCAL_MODELS=true`, or a cloud key).
+- **An endpoint URL that ends in `/v1`** (or in the full API path) is now cut there. A gateway that needs
+  `/v1` twice in the request path can no longer be addressed; give it a route without the first one,
+  and, if its replies name no model, run `clawmem embed --force`: the URL is then the name the vectors are stored under.
+- **Hermes:** `clawmem setup hermes` replaces the copy step. It moves a copied plugin aside and links the installed one; restart
+  Hermes afterwards. An existing copy keeps working, and `clawmem doctor` now reports it as a fault when it differs from the
+  installed ClawMem.
+- **`CLAWMEM_EMBED_FORMAT`:** set it only together with `clawmem embed --force`, and in every process that uses the vault (hooks,
+  watcher, embed timer, MCP server). Until the vault is rebuilt, vector search under the new format is refused and hooks fall back to keyword search.
 
 ---
 

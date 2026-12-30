@@ -130,6 +130,23 @@ export function formatNotReadyMessage(url: string, budgetMs: number, last: Probe
 }
 
 /** A squatted port: the endpoint answers HTTP but not the embeddings API. No cooldown or fallback applies here. */
+/**
+ * What `clawmem doctor` says about the embedding endpoint. `fallback`: the in-process model may stand in (no cloud key, no
+ * CLAWMEM_NO_LOCAL_MODELS=true); a server that is not running is then an ordinary install and not a fault. A server that
+ * answers something else than an embedding is a fault either way.
+ */
+export function describeEmbedEndpoint(endpoint: string, probe: RemoteEmbedProbeResult, fallback: boolean, pending: number): { level: "ok" | "note" | "fault"; text: string } {
+  if (probe.kind === "ok") return { level: "ok", text: `${endpoint} answers (${probe.dim} dimensions)` };
+  if (probe.kind === "transport" || probe.kind === "timeout") {
+    const why = probe.kind === "timeout" ? "did not answer in time" : `could not be reached (${probe.detail})`;
+    return fallback
+      ? { level: "note", text: `${endpoint} ${why} — the in-process fallback model embeds instead` }
+      : { level: "fault", text: `${endpoint} ${why}. There is no fallback: ${pending} pending document(s) stay without vectors and vector search is off until it answers` };
+  }
+  const why = probe.kind === "malformed" ? `answered ${probe.status} without an embedding (${probe.detail})` : `answered HTTP ${probe.status}`;
+  return { level: "fault", text: `${endpoint} ${why} — reachable but NOT serving embeddings (a wrong path, another service on the port, a wrong key or an unknown model name). Set CLAWMEM_EMBED_URL to the server root and CLAWMEM_EMBED_MODEL to a model the server lists at /v1/models` };
+}
+
 export function formatInstantTripMessage(url: string, status: number): string {
   return `Embed server ${url} answers HTTP but not the embeddings API: HTTP ${status} — a correctly-routed embeddings ` +
     `endpoint never returns this status; another service is likely listening at that address. Check ` +
