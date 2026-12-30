@@ -4,6 +4,27 @@ For upgrade instructions (migration steps, opt-in features, verification command
 
 ---
 
+## v0.46.1 — linking a new note stalls the watcher for seconds, not a minute
+
+On a large vault the watcher stopped answering for most of a minute each time its background worker linked a new note,
+three notes in a row. One statement computed the distance from the note to every document. The vector daemon runs in the
+same process, so a prompt that came in that time lost its vector results and used keyword search alone.
+
+- The neighbours of a note now come from sqlite-vec's nearest-neighbour index, and the worker pauses between two notes so
+  that waiting searches run. On a vault of 330,000 vectors one note took 46 to 61 seconds; it now takes about 2, the time
+  of one vector search (twice that for about one note in 80, which needs a second, deeper search).
+- The links do not change: on that vault, five notes compared with the old statement, two of them with the second search,
+  gave identical neighbours and distances.
+- **Some notes still take the old, slow way**, because a link is written once and must be right:
+  - on a vault without a clean stored-vector [health verdict](docs/reference/cli.md#stored-vector-health-verdict-v0460),
+    since a damaged vector can hide others from the index, or when a search meets one the verdict does not know. The watcher normally records the verdict by itself;
+    `clawmem doctor --full` records one on request. If it counts damaged vectors, run `clawmem repair vectors --run`, then
+    `clawmem embed`;
+  - a note with more than 4,000 nearer fragments of long documents in front of its neighbours. None of 160 notes tried on
+    that vault was one.
+
+---
+
 ## v0.46.0 — exact filtered vector search; a recorded stored-vector health verdict; hybrid `memory_retrieve` ranks by relevance
 
 ### Filtered vector search is exact

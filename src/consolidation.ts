@@ -13,7 +13,7 @@
  */
 
 import type { Store } from "./store.ts";
-import { monoNow, deadlineAfter, duration, isExpired, isoNow, epochNow, epochMs, timeoutSignal, type MonoDeadline } from "./clock.ts";
+import { monoNow, deadlineAfter, duration, isExpired, isoNow, epochNow, epochMs, timeoutSignal, sleep, type MonoDeadline } from "./clock.ts";
 import { budgetLayerOf, type LlamaCpp, type BudgetLlm, type LlmBackendId, type LlmCapacity, type ChatTokenCount } from "./llm.ts";
 import { MAX_LLM_GENERATE_TIMEOUT_MS } from "./limits.ts";
 import { extractJsonFromLLM } from "./amem.ts";
@@ -418,6 +418,9 @@ export async function runConsolidationTick(
   }
 }
 
+/** Between two documents of one backfill: long enough for a waiting search to embed its query and scan. */
+const ENRICH_PAUSE = duration(250);
+
 /**
  * Phase 1: Find and enrich up to 3 documents missing A-MEM metadata. The legacy pre-compaction
  * snapshot is never selected (62.2): it is no enrichment input, and a selected row that can never
@@ -441,8 +444,10 @@ async function backfillAmem(store: Store, llm: LlamaCpp): Promise<void> {
 
   console.log(`[consolidation] Enriching ${docs.length} documents`);
 
-  for (const doc of docs) {
+  for (const [i, doc] of docs.entries()) {
     try {
+      // Linking searches the vector index in one synchronous call. The pause lets the searches that waited for it run before the next.
+      if (i > 0) await sleep(ENRICH_PAUSE);
       const note = await store.constructMemoryNote(llm, doc.id);
       // A refused (empty) note leaves amem_* NULL, which is exactly the state this backfill
       // selects on — so skip the link pass and say so, rather than reporting an enrichment

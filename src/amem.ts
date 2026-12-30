@@ -15,6 +15,7 @@ import { enrichDocumentEntities } from "./entity.ts";
 import { EVOLUTION_WRITER, notLegacyArtifactSql, notLegacyTaintedNoteSql } from "./compaction-state.ts";
 import { relWeightSql } from "./relation-weight.ts";
 import { usableDistance } from "./vector-guard.ts";
+import { nearestDocuments, type NearDocument } from "./nearest-documents.ts";
 import { runExact } from "./stored-copy.ts";
 import { extractContext, isExampleReasoning, ownLabels, repeatsItsPrompt, shownContext, storedLabels } from "./amem-note.ts";
 
@@ -654,6 +655,8 @@ function isVectorIndexUnavailable(error: unknown): boolean {
     message.includes("no such column: embedding") ||
     message.includes("no such column: v1.embedding") ||
     message.includes("no such column: v2.embedding") ||
+    message.includes("no such column: distance") ||
+    message.includes("no such column: k") ||
     message.includes("no such function: vec_distance_cosine") ||
     message.includes("no such module: vec0");
 }
@@ -669,10 +672,8 @@ function isSqlSchemaError(error: unknown): boolean {
 /** The least cosine similarity of a link that no model typed: the floor of `build_graphs`. */
 export const MIN_LINK_SIMILARITY = 0.7;
 
-type LinkNeighbor = { target_id: number; target_hash: string; target_title: string; target_context: string | null; distance: number };
-
 /** Writes one link while both documents are active and hold the content the link was made from. True when a row was added. */
-function insertLink(db: Database, source: { id: number; hash: string }, target: LinkNeighbor, type: string, weight: number, metadata: string | null): boolean {
+function insertLink(db: Database, source: { id: number; hash: string }, target: NearDocument, type: string, weight: number, metadata: string | null): boolean {
   return db.prepare(`
     INSERT OR IGNORE INTO memory_relations (source_id, target_id, relation_type, weight, metadata, created_at)
     SELECT s.id, t.id, ?, ?, ?, ? FROM documents s, documents t
@@ -741,32 +742,13 @@ export async function generateMemoryLinks(
     if (!vecTableExists) return 0;
 
     // Find k-nearest neighbors using vector similarity
-    let neighbors: LinkNeighbor[] = [];
+    let neighbors: NearDocument[] = [];
     try {
-      const sourceVectorExists = !!store.db.prepare(
-        `SELECT 1 FROM vectors_vec WHERE hash_seq = ? LIMIT 1`
-      ).get(`${sourceDoc.hash}_0`);
-      if (!sourceVectorExists) return 0;
-
-      neighbors = store.db.prepare(`
-        SELECT
-          d2.id as target_id,
-          d2.hash as target_hash,
-          d2.title as target_title,
-          CASE WHEN ${notLegacyTaintedNoteSql("d2")} THEN d2.amem_context END as target_context,
-          vec_distance_cosine(v1.embedding, v2.embedding) as distance
-        FROM vectors_vec v1, vectors_vec v2
-        JOIN documents d2 ON v2.hash_seq = d2.hash || '_0'
-        WHERE v1.hash_seq = ? || '_0'
-          AND d2.id != ?
-          AND d2.active = 1
-          AND ${notLegacyArtifactSql("d2")}
-          AND vec_distance_cosine(v1.embedding, v2.embedding) IS NOT NULL
-        ORDER BY distance
-        LIMIT ?
-      `).all(sourceDoc.hash, sourceDoc.id, kNeighbors) as LinkNeighbor[];
-      // v0.43.7 (82.2 D4): a NULL distance takes no place (the query excludes it). A row SQL returned whose
-      // distance is not usable (an infinity, a value outside [0, 2]) is not a neighbour: skipped and counted.
+      const nearest = nearestDocuments(store.db, sourceDoc, kNeighbors, amemUsesLlm() ? undefined : 1 - MIN_LINK_SIMILARITY);
+      if (!nearest) return 0;
+      neighbors = nearest;
+      // v0.43.7 (82.2 D4): a row SQL returned whose distance is not usable (an infinity, a value outside [0, 2]) is
+      // not a neighbour: skipped and counted.
       const returned = neighbors.length;
       neighbors = neighbors.filter(n => usableDistance(n.distance) !== null);
       if (neighbors.length < returned) {
