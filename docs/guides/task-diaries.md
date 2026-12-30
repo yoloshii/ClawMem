@@ -35,7 +35,7 @@ A supplier uploads a price list of up to 50,000 rows, and the site stays respons
 - Files over 100 MB were not tried.
 ```
 
-- **`content_type: decision`** sets how the diary ages in ranking. Without it the type comes from the file path: most diaries become a `note` with a 60-day half-life, and a file name with `status` in it becomes `progress` with 45 days. A `decision` has 180 days and is exempt from attention decay ([composite scoring](../concepts/composite-scoring.md)).
+- **`content_type: decision`** sets how the diary ages in ranking. Without it the type comes from words in the file path: most diaries become a `note` with a 60-day half-life, `status` in the name makes it `progress` with 45 days, and `session` makes it a `handoff` with 30, so `2026-10-04-session-login.md` fades fastest of the three. A `decision` has 180 days and is exempt from attention decay ([composite scoring](../concepts/composite-scoring.md)).
 - **"Tried and dropped"** is the section to insist on. The code shows what you chose. Nothing else shows what you ruled out.
 - **Dates and commit hashes** let a reader check a claim against the repository.
 
@@ -48,7 +48,13 @@ clawmem collection add ~/projects/myapp/.tasks --name myapp-tasks
 clawmem update --embed
 ```
 
-Check it with a word that only the diary has:
+If `clawmem watch` runs, restart it after `collection add`. It reads the list of collections when it starts, so until then it does not see changes in the new folder. As a service on Linux:
+
+```bash
+systemctl --user restart clawmem-watcher.service
+```
+
+Check the index with a word that only the diary has:
 
 ```bash
 clawmem search "supplier prices chunks"
@@ -65,6 +71,7 @@ Put this into `CLAUDE.md` or `AGENTS.md`:
 
 - Before a task, search the memory with two or three short queries that name the mechanism, not the whole goal.
 - Keep one diary per task in `.tasks/YYYY-MM-DD-<slug>.md` with the sections Goal, Decided, Tried and dropped, Open.
+- Start the file with frontmatter that has `title` and `content_type: decision`. Without it the diary ages as a note.
 - Add a dated line when something is decided or dropped, with the reason. Do not save it for the end.
 - When a task replaces an earlier decision, change the status line of the old diary to
   `Status: superseded by <file>` and say what no longer holds.
