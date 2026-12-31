@@ -4206,6 +4206,8 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
   const ftsQuery = buildFTS5Query(query);
   if (!ftsQuery) return [];
 
+  // CROSS JOIN fixes the order: the keyword index first, then its documents. With a plain JOIN, SQLite chose the other
+  // order for the observation lane: every document of `_clawmem`, and the MATCH anew for each. Minutes on 50,000 documents.
   let sql = `
     SELECT
       'clawmem://' || d.collection || '/' || d.path as filepath,
@@ -4216,8 +4218,8 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
       d.modified_at,
       bm25(documents_fts, 10.0, 1.0) as bm25_score
     FROM documents_fts f
-    JOIN documents d ON d.id = f.rowid
-    JOIN content ON content.hash = d.hash
+    CROSS JOIN documents d ON d.id = f.rowid
+    CROSS JOIN content ON content.hash = d.hash
     WHERE documents_fts MATCH ? AND d.active = 1 AND d.invalidated_at IS NULL
       AND ${notLegacyArtifactSql("d", "content.doc")}
   `;
@@ -4257,8 +4259,8 @@ export function searchFTS(db: Database, query: string, limit: number = 20, colle
     sql += ` AND d.path LIKE 'observations/%' AND d.observation_type IS NOT NULL`;
   }
 
-  // bm25 lower is better; sort ascending.
-  sql += ` ORDER BY bm25_score ASC LIMIT ?`;
+  // bm25 lower is better; sort ascending. Equal scores stand in the order of their ids, so the cut does not depend on the plan.
+  sql += ` ORDER BY bm25_score ASC, d.id ASC LIMIT ?`;
   params.push(limit);
 
   const rows = db.prepare(sql).all(...params) as { filepath: string; display_path: string; title: string; body: string; hash: string; modified_at: string; bm25_score: number }[];

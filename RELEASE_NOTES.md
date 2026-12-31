@@ -4,6 +4,21 @@ For upgrade instructions (migration steps, opt-in features, verification command
 
 ---
 
+## v0.47.3 — "why" searches no longer hang on a large vault
+
+A "why" question to `memory_retrieve` also searches the observations ClawMem took from your sessions. SQLite ran that keyword
+search in the wrong order: it went through every document of the internal `_clawmem` collection and searched the whole keyword
+index again for each. On a vault with 53,000 of them a two-word search took 10.7 seconds and a full question was not done
+after 10 minutes. The search blocks its process, so the MCP server answered nothing else meanwhile. "Why" parts of a
+`query_plan` run the same search. `intent_search` and the REST API do not.
+
+- **The keyword index is read first now, always.** The same two-word search takes a millisecond and finds the same documents.
+- Documents with exactly the same keyword score now stand in a fixed order, so which of them makes the cut no longer depends
+  on how SQLite runs the search.
+- The fault has been there since v0.32.0 and grows with the number of session notes, so a small vault never showed it.
+
+---
+
 ## v0.47.2 — a huge folder tree no longer holds up the watcher's start
 
 At start `clawmem watch` walks every collection path to find the directories to watch, at most 500 per path
