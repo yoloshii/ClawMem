@@ -4,6 +4,43 @@ For upgrade instructions (migration steps, opt-in features, verification command
 
 ---
 
+## v0.49.0 — fast vector search on a large vault
+
+Every vector search read every stored vector. On a vault with 335,000 of them (2,560 values each) one search took 2 to 5 seconds. The prompt
+hook gives its vector search 0.9 or 2 seconds, so on that vault it gave up nearly every time, and prompts got keyword results
+only, without a word about it. `query` makes several such searches and took 15 to 29 seconds.
+
+- **A large vault now keeps a second, smaller copy of its vectors.** Each value is stored in 8 bits, a quarter of the size. A
+  search reads the small copy first and then the original vectors of the few dozen best rows, so every score you see is still the
+  exact one.
+- **It builds itself** once the vectors take more than 512 MB, about 52,000 vectors with 2,560 values or 175,000 with 768.
+  `clawmem watch` and `clawmem embed` build it and keep it current, in a process of their own. For the vault above that took two and a half
+  minutes. Until it is ready, searches run as before. A smaller vault gets no copy.
+- **The vault file grows** by about a quarter of the size of its vectors: 0.9 GB on that 9.5 GB vault. `CLAWMEM_VEC8=off` switches the copy off.
+- **The several searches inside `query` and `query_plan` share one pass** over the vectors.
+- **Loading the results takes less work.** ClawMem looked through the list of all stored fragments to find the few it
+  needed, and parsed `config.yaml` three times per result. On the big vault that was half a second to a second per search. The
+  smaller the vault, the less you will notice.
+
+On a copy of that vault, with other work running on the machine and the vault in the file cache:
+
+| | v0.48.0 | v0.49.0 |
+|---|---|---|
+| the hook's vector search, 30 prompts | none done in 2 s | all done in 0.9 s, half of them in 0.6 s |
+| one search, internal notes left out (median of 73) | 2.8 s | 0.5 s |
+| `query` over MCP | 15–29 s | 3–6 s |
+
+The file cache matters. When other programs had pushed most of the vault out of memory, only 12 of the 30 searches were done in 2 s. The watcher
+reads the vectors back in every 10 minutes, but a machine without enough memory for them will still lose some searches.
+
+**Is it still exact?** The scores are. Which documents make the list is decided with a safety margin of seven times the expected rounding
+error, and that is a statistical limit, not a proof. We ran 73 real prompts through six kinds of filter on both versions: the same documents
+with the same scores, 438 times out of 438, except that equally near notes can stand in another order or in for one another at the end of the list. The largest rounding error we met was 5.4 of
+those 7, in 2.3 million pairs of a prompt and a note; with the default EmbeddingGemma model it was 4.7 in 1.5 million. ClawMem also checks the copy on your own vault with sample searches before it uses it, and goes back to reading everything if
+they differ. `clawmem doctor` shows the state.
+
+---
+
 ## v0.48.0 — one score scale for "why", entity and multi-topic searches
 
 Several searches combine lists whose scores do not compare: keyword scores, vector similarity, graph scores. Some of them

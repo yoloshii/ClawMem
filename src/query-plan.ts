@@ -39,6 +39,12 @@ export async function runQueryPlan(store: Store, llm: LLM, query: string, opts: 
   const associations = new Map<string, CausalAssociation[]>();
   const degraded: DegradedLeg[] = [];
 
+  const vectorClauses = clauses.flatMap((clause, i) => clause.type === "vector" ? [i] : []);
+  const vectorSearch = await store.searchVecDetailedLegs(vectorClauses.map(i => {
+    const { query: text, collections } = clauses[i]!;
+    return { query: text, limit: 20, opts: { collections, excludeCollections: opts.excludedFor(collections) } };
+  }), DEFAULT_EMBED_MODEL);
+
   for (const [i, clause] of clauses.entries()) {
     const excluded = opts.excludedFor(clause.collections);
     const leg = `${opts.legPrefix}clause${i}`;
@@ -48,7 +54,7 @@ export async function runQueryPlan(store: Store, llm: LLM, query: string, opts: 
     } else if (clause.type === "vector") {
       // A clause whose query vector was refused is dropped alone and listed.
       try {
-        const det = await store.searchVecDetailed(clause.query, DEFAULT_EMBED_MODEL, 20, { collections: clause.collections, excludeCollections: excluded });
+        const det = await vectorSearch(vectorClauses.indexOf(i));
         results = det.results;
         degraded.push(...vectorLegEntries(`${leg}:vector`, det));
       } catch (e) {

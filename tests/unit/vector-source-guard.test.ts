@@ -25,6 +25,7 @@ const ALLOWED: Record<string, Record<string, string>> = {
     "new Float32Array([Math.cos(angle)": "vecSelfCheck: a fixed unit point of the in-memory self-check table",
     "new Float32Array([1, 0])": "vecSelfCheck: the fixed query of the in-memory self-check",
   },
+  "vec8-maintain.ts": { "new Float32Array(VEC8_ROWS)": "Packer: the empty per-row factor columns of a new block" },
   "graph-traversal.ts": { "new Float32Array(0)": "an empty array = no usable vector (affinity 0)" },
 };
 

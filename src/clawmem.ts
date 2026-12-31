@@ -36,6 +36,7 @@ import { storableVector, isRefusedEmbedResponse } from "./vector-guard.ts";
 import { cliVectorLeg, cliVectorReport, VECTOR_SEARCH_UNAVAILABLE, type CliVectorLeg } from "./cli-vector-leg.ts";
 import { finaliseEmbedAbort, type EmbedChargeReceipt } from "./embed-abort.ts";
 import { startVectorDaemon, vectorDaemonHealth, type VectorDaemonHandle } from "./vector-daemon.ts";
+import { createVec8Runner } from "./vec8-supervisor.ts";
 import { createVectorPrewarmer, prewarmNote, startPeriodicPrewarm, type PrewarmResult } from "./vector-prewarm.ts";
 import {
   getDefaultLlamaCpp,
@@ -1266,6 +1267,21 @@ async function cmdEmbed(args: string[]) {
     clearInterval(heartbeat);
     releaseWorkerLease(s, LEASE_NAME, leaseToken);
     await disposeDefaultLlamaCpp();
+  }
+  await followNewVectors(s);
+}
+
+/** After an embed run: bring the fast-search tables of a large vault up to date. They are derived: a failure is said and changes nothing else. */
+async function followNewVectors(s: Store): Promise<void> {
+  try {
+    const { vec8Work } = await import("./vec8-maintain.ts");
+    const work = vec8Work(s.db);
+    if (!work.task) return;
+    console.log(`${c.dim}Fast-search tables: ${work.why}; working on ${work.vectors} vectors (Ctrl+C is safe, the next run goes on)${c.reset}`);
+    const outcome = await createVec8Runner(s.dbPath).run()!;
+    console.log(`${c.dim}Fast-search tables: ${outcome.why}${c.reset}`);
+  } catch (e) {
+    console.log(`${c.yellow}!${c.reset} Fast-search tables: ${(e as Error).message}`);
   }
 }
 
@@ -3715,6 +3731,8 @@ async function cmdWatch() {
   // Made before the signal handlers, started later: a signal that arrives in between still finds it, and a stopped
   // prewarmer starts no reader.
   const prewarmer = createVectorPrewarmer(s.dbPath);
+  const vec8Runner = createVec8Runner(s.dbPath);
+  let vec8TimerHandle: Timer | null = null;
   let backgroundStarted: Promise<void> = Promise.resolve();
   let vectorDaemonHandle: VectorDaemonHandle | null = null;
   let stopWorker: import("./stop-worker.ts").StopWorkerHandle | null = null;
@@ -3733,6 +3751,11 @@ async function cmdWatch() {
       prewarmTimerHandle = null;
     }
     prewarmer.stop();
+    if (vec8TimerHandle) {
+      clearInterval(vec8TimerHandle);
+      vec8TimerHandle = null;
+    }
+    vec8Runner.stop();
     // The background workers start when the first warm-up ends. One that is starting now is waited for, so that it is
     // stopped below; after `stop()` none starts.
     await backgroundStarted.catch(() => { /* it did not start: nothing to stop */ });
@@ -3803,7 +3826,27 @@ async function cmdWatch() {
     if (note && (always || (result.status === "failed" && !lastWarmupFailed))) console.log(`${c.dim}[watch] ${note}${c.reset}`);
     lastWarmupFailed = result.status === "failed";
   };
+  // The fast-search tables of a large vault: a look now and every 10 minutes, the work in a child process.
+  const { healthCheckOwed, vec8Work } = await import("./vec8-maintain.ts");
+  let lastVec8Note = "";
+  const followVectors = async () => {
+    try {
+      const work = vec8Work(s.db);
+      if (!work.task && !healthCheckOwed(s.db)) return;                      // the child starts that check when it is through
+      const running = vec8Runner.run();
+      if (!running) return;
+      const outcome = await running;
+      if (!work.task && outcome.status === "nothing") return;
+      const note = `fast-search tables: ${work.why} → ${outcome.status === "done" ? `${outcome.why}` : `${outcome.status}, ${outcome.why}`}`;
+      if (note !== lastVec8Note) console.log(`${c.dim}[watch] ${note}${c.reset}`);
+      lastVec8Note = note;
+    } catch (e) {
+      console.log(`${c.dim}[watch] fast-search tables: ${(e as Error).message}${c.reset}`);
+    }
+  };
   const startBackgroundWork = async () => {
+    void followVectors();
+    vec8TimerHandle = setInterval(() => { void followVectors(); }, 600_000);
     // 62.1 D11: the stop-pipeline worker drains what no later Stop will, on a vault with no collections too.
     stopWorker = await startStopWorkerForWatch(s);
     console.log(`${c.dim}[watch] stop-pipeline worker started (every 60s)${c.reset}`);
@@ -4321,6 +4364,12 @@ async function cmdDoctor(args: string[] = []) {
       } else {
         console.log(`${c.green}✓${c.reset} Vector consistency: ${vc.vvCount} vectors match ${vc.cvCount} metadata rows (${vc.pending} pending)`);
       }
+    }
+    if (hasVectors) {
+      const { describeVec8, vec8Work } = await import("./vec8-maintain.ts");
+      const work = vec8Work(s.db);
+      if (work.meta) console.log(`${work.meta.state === "unfit" ? `${c.yellow}!${c.reset}` : `${c.green}✓${c.reset}`} Fast-search tables: ${describeVec8(work)}`);
+      else if (work.task) console.log(`${c.yellow}!${c.reset} Fast-search tables: not built yet for ${work.vectors} vectors — 'clawmem watch' and 'clawmem embed' build them, or run 'clawmem repair vec8'`);
     }
     // Mixed embedding models = a heterogeneous vector space (cosine across different
     // models is meaningless) even when keys/dimensions are consistent. Flag it.
@@ -6351,6 +6400,7 @@ async function cmdRepair(args: string[]) {
   if (sub === "entities") return cmdRepairEntities(rest);
   if (sub === "vectors") return cmdRepairVectors(rest);
   if (sub === "notes") return cmdRepairNotes(rest);
+  if (sub === "vec8") return cmdRepairVec8(rest);
   if (sub === "counters") {
     const { values } = parseArgs({
       args: rest,
@@ -6458,7 +6508,7 @@ async function cmdRepair(args: string[]) {
     console.log(`quarantined ranges ${h.stopRetries.count} (unavailable ${h.unavailableRanges}) · feedback pending ${h.feedbackPending.count} (keyless ${h.keylessPending}), provisional ${h.feedbackProvisional.count} · judge deferred ${h.judgeDeferred.count}, to repeat ${h.judgeRetries.count} · handoff renders ${h.handoffRenders.count} · causal runnable ${h.causalRunnable}, waiting on mode off ${h.causalWaitingOff}`);
     return;
   }
-  die("Usage: clawmem repair counters [--apply] [--restore <op>] [--remove-fence] [--force]\n       clawmem repair stop-queue [--retry-now <id[,id…]|held> [--limit N]] [--run] [--dismiss <id>] [--dismiss-causal]\n       clawmem repair entities [--vault <name>] [--apply [--expect <digest>]] [--restore <op>] [--json]\n       clawmem repair notes [--vault <name>] [--run] [--json]");
+  die("Usage: clawmem repair counters [--apply] [--restore <op>] [--remove-fence] [--force]\n       clawmem repair stop-queue [--retry-now <id[,id…]|held> [--limit N]] [--run] [--dismiss <id>] [--dismiss-causal]\n       clawmem repair entities [--vault <name>] [--apply [--expect <digest>]] [--restore <op>] [--json]\n       clawmem repair notes [--vault <name>] [--run] [--json]\n       clawmem repair vec8");
 }
 
 /** The vaults a `repair` command can name: the default index first, then each configured vault on another file. */
@@ -6587,6 +6637,19 @@ async function cmdRepairVectors(args: string[]) {
     }
   }
   process.exitCode = report.exit;
+}
+
+/** `clawmem repair vec8`: forget the fast-search tables, a failed audit included, and build them again. They are derived from the stored vectors. */
+async function cmdRepairVec8(args: string[]) {
+  if (args.length > 0) die("Usage: clawmem repair vec8");
+  const { describeVec8, vec8Work } = await import("./vec8-maintain.ts");
+  const { usableVec8 } = await import("./vec8.ts");
+  const s = getStore();
+  const outcome = await createVec8Runner(s.dbPath).run({ rebuild: true })!;
+  const work = vec8Work(s.db), ended = outcome.status === "done" || outcome.status === "nothing";
+  console.log(`Fast-search tables: ${ended ? describeVec8(work) : `${outcome.status}, ${outcome.why}`}`);
+  // 0 says: this run came to its end, and searches use the new tables or the vault is not to have any.
+  if (!ended || (work.wanted && !(work.meta && usableVec8(s.db, work.meta.dims)))) process.exitCode = 1;
 }
 
 // v0.45.0: `clawmem repair notes` — notes and links that hold the example of an old prompt. Dry run by default. Exits: 0 nothing
@@ -6904,6 +6967,8 @@ ${c.bold}Repair:${c.reset}
   clawmem repair entities [--vault <name>] [--apply [--expect <digest>]] [--restore <op>] [--json]
                                        Fix entity links written before v0.43.2's resolver fix (dry run without --apply)
 
+  clawmem repair vec8
+      Build the fast-search tables of a large vault again (they are derived from the stored vectors)
   clawmem repair notes [--vault <name>] [--run] [--json]
                                        Replace notes and links that hold an old prompt's example text; no model calls (dry run without --run)
 

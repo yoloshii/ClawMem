@@ -132,12 +132,22 @@ ClawMem's mutation contract.
 ### Vector cache warm-up
 
 `clawmem watch` reads the stored vectors into the OS page cache when it starts and again on an interval, so that a
-prompt's vector search does not wait for the disk. A child process does the reading (v0.47.1).
+prompt's vector search does not wait for the disk. A child process does the reading (v0.47.1). On a large vault it reads the 8-bit copy first (v0.49.0).
 
 | Variable | Default | Effect |
 |---|---|---|
 | `CLAWMEM_PREWARM_INTERVAL_MS` | `600000` | Milliseconds between two warm-ups. `0` leaves only the one at start; a smaller value than `60000` counts as `60000`. |
 | `CLAWMEM_PREWARM_READERS` | `8` | **v0.47.1.** How many parts of the index are read at the same time, 1 to 32. The default suits an SSD. On a spinning disk try `1`: the watcher logs how long the warm-up at start took (`vector cache prewarmed (… MB in … s)`). |
+
+### Fast search on a large vault
+
+Above a size, ClawMem keeps an 8-bit copy of the stored vectors in the vault and searches that (v0.49.0,
+[how it works](../concepts/architecture.md#fast-vector-search-on-a-large-vault-v0490)).
+
+| Variable | Default | Effect |
+|---|---|---|
+| `CLAWMEM_VEC8` | (on) | `off`: the copy is neither used nor built nor warmed up. Set it for every process that opens the vault. An existing copy stays until `clawmem repair vec8` runs with the same setting. |
+| `CLAWMEM_VEC8_MIN_MB` | `512` | From how many megabytes of vectors (rows × dimensions × 4 bytes) the copy is built. `0` builds it on every vault that has vectors. It is emptied again below three quarters of this. Read by `clawmem watch`, `clawmem embed` and `clawmem repair vec8`. |
 
 ## Hooks, session & paths
 

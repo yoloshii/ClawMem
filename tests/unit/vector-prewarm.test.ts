@@ -9,6 +9,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createStore } from "../../src/store.ts";
+import { maintainVec8 } from "../../src/vec8-maintain.ts";
 import {
   createVectorPrewarmer, prewarmNote, resolvePrewarmReaders, startPeriodicPrewarm, PREWARM_DEFAULT_READERS, type PrewarmResult,
 } from "../../src/vector-prewarm.ts";
@@ -43,6 +44,14 @@ describe("the reader", () => {
     expect(result.status).toBe("warmed");
     // 2500 vectors fill three chunks; each is allocated whole.
     expect((result as { bytes: number }).bytes).toBe(3 * 1024 * dim * 4);
+  });
+
+  it("reads the 8-bit copy of a large vault as well, unless it is switched off", async () => {
+    const path = vaultWith(1100, 32), chunks = 2 * 1024 * 32 * 4;
+    expect(await maintainVec8(path, { limits: { buildBytes: 0, dropBytes: 0 }, pauseMs: 0 })).toMatchObject({ tasks: ["start", "append", "audit"] });
+    expect(await createVectorPrewarmer(path).run()!).toMatchObject({ status: "warmed", bytes: chunks + 1100 * 32 });
+    process.env.CLAWMEM_VEC8 = "off";
+    try { expect(await createVectorPrewarmer(path).run()!).toMatchObject({ status: "warmed", bytes: chunks }); } finally { delete process.env.CLAWMEM_VEC8; }
   });
 
   it("one reader reads the same as many", async () => {

@@ -117,13 +117,23 @@ export function loadConfig(): CollectionConfig {
 }
 
 /**
+ * The last text parsed and what it said. A search asks for the config three times per result, and parsing takes some
+ * milliseconds each time. The file is still read on every call, so an edit is seen at once; callers get their own copy, because
+ * some of them change it.
+ */
+let lastParsed: { configPath: string; content: string; config: CollectionConfig } | null = null;
+
+/**
  * Read and parse the config file. The text comes back with the effective config so a writer can
  * edit exactly the text these checks accepted (see readConfigForEdit).
  */
 function readConfigFile(configPath: string): { content: string; config: CollectionConfig } {
   try {
     const content = readFileSync(configPath, "utf-8");
-    return { content, config: parseConfigText(content, configPath) };
+    if (lastParsed?.configPath !== configPath || lastParsed.content !== content) {
+      lastParsed = { configPath, content, config: parseConfigText(content, configPath) };
+    }
+    return { content, config: structuredClone(lastParsed.config) };
   } catch (error) {
     throw new Error(`Failed to parse ${configPath}: ${error}`);
   }

@@ -19,6 +19,7 @@ import { freshStamp, hasStopStamps, installStopPipelineSchema, stampAssign, stam
 import { reconcileRestoredSessionDocs } from "./stop-session-docs.ts";
 import { Database } from "bun:sqlite";
 import { openDatabase } from "./sqlite-guard.ts";
+import { distrustVec8, nearestDocumentsIn, nearestRows, requestVec8Audit, scoreAll, usableVec8, Vec8Fault, vec8TablesExist, Vec8Violation, type FilteredWalk, type Vec8Meta, type Vec8Scores } from "./vec8.ts";
 import { displayEndpoint, displayModel } from "./endpoint-env.ts";
 import { healthFaultsFor, loadVectorHealth } from "./vector-health-verdict.ts";
 import { normalizedContent, refuseLeadingMark, stripLeadingMarks } from "./text-policy.ts";
@@ -1722,6 +1723,7 @@ export type Store = {
   searchVec: (query: string, model: string, limit?: number, collectionId?: number, collections?: string[], dateRange?: { start: string; end: string }, deadline?: MonoDeadline) => Promise<SearchResult[]>;
   searchVecWithFaults: (query: string, model: string, limit?: number, collectionId?: number, collections?: string[], dateRange?: { start: string; end: string }, deadline?: MonoDeadline) => Promise<VecSearchResult>;
   searchVecDetailed: (query: string, model: string, limit?: number, opts?: VecSearchDetailedOpts) => Promise<VecSearchDetailedResult>;
+  searchVecDetailedLegs: (legs: VecLeg[], model: string) => Promise<(i: number) => Promise<VecSearchDetailedResult>>;
 
   // Query expansion & reranking
   expandQuery: (query: string, model?: string, intent?: string, opts?: { deadline?: MonoDeadline }) => Promise<ExpandedQuery[]>;
@@ -1937,6 +1939,7 @@ export function createStore(dbPath?: string, opts?: { readonly?: boolean; busyTi
     searchVec: (query: string, model: string, limit?: number, collectionId?: number, collections?: string[], dateRange?: { start: string; end: string }, deadline?: MonoDeadline) => searchVec(db, query, model, limit, collectionId, collections, dateRange, deadline),
     searchVecWithFaults: (query: string, model: string, limit?: number, collectionId?: number, collections?: string[], dateRange?: { start: string; end: string }, deadline?: MonoDeadline) => searchVecWithFaults(db, query, model, limit, collectionId, collections, dateRange, deadline),
     searchVecDetailed: (query: string, model: string, limit?: number, opts?: VecSearchDetailedOpts) => searchVecDetailed(db, query, model, limit, opts),
+    searchVecDetailedLegs: (legs: VecLeg[], model: string) => searchVecDetailedLegs(db, legs, model),
 
     // Query expansion & reranking
     expandQuery: (query: string, model?: string, intent?: string, opts?: { deadline?: MonoDeadline }) => expandQuery(query, model, db, intent, opts),
@@ -4399,6 +4402,26 @@ const VEC_DOC_JOIN_SQL = `JOIN documents d ON d.hash = cv.hash AND d.active = 1 
     JOIN content ON content.hash = d.hash`;
 
 /**
+ * The join that hydrates given hits: VEC_DOC_JOIN_SQL's, written out with a fixed order. The hit list drives (CROSS JOIN), each
+ * hit's fragment comes from content_vectors' primary key and its documents from the hash index. Asking for
+ * `cv.hash || '_' || cv.seq IN (…)` alone reads every fragment of the vault, 0.3 to 0.7 s on 335,000 of them. `param` is the
+ * statement's FIRST parameter. ClawMem keeps no planner statistics, hence the hint; a read-only open of an older vault may
+ * lack the index, and a hint naming a missing one is an SQL error.
+ */
+function vecHitJoin(db: Database, hashSeqs: readonly string[]): { sql: string; param: string } {
+  const hint = db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_documents_hash'`).get()
+    ? " INDEXED BY idx_documents_hash" : "";
+  return {
+    sql: `FROM json_each(?) j
+    CROSS JOIN content_vectors cv ON cv.hash = json_extract(j.value, '$[0]') AND cv.seq = json_extract(j.value, '$[1]')
+      AND cv.hash || '_' || cv.seq = json_extract(j.value, '$[2]')
+    CROSS JOIN documents d${hint} ON d.hash = cv.hash AND d.active = 1 AND d.invalidated_at IS NULL
+    CROSS JOIN content ON content.hash = d.hash`,
+    param: JSON.stringify([...new Set(hashSeqs)].map(key => { const cut = key.lastIndexOf("_"); return [key.slice(0, cut), Number(key.slice(cut + 1)), key]; })),
+  };
+}
+
+/**
  * The ONE eligibility predicate. It follows `AND ${notLegacyArtifactSql("d", "content.doc")}`
  * over VEC_DOC_JOIN_SQL at every site — E (the eligible ids), E-round hydration, hydrateVecResults,
  * hydrateVecResultsClassified and projectVecResults — so they cannot drift. Clause text and order are
@@ -4435,6 +4458,59 @@ function vecPredicateSql(
   return { sql, params };
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// The fast route on a large vault (vec8.ts). Every function here answers null when the full scan has to: the derived
+// tables are missing (every small vault), not ready, or cannot settle this search.
+// ─────────────────────────────────────────────────────────────────────────────
+
+let vec8FailureWarned = false;
+/** The scores of several searches from one pass over the vectors, by the query's own array. Set only for the length of one
+ * synchronous stretch inside one read transaction (searchVecDetailedLegs). */
+let sharedScores: Map<Float32Array, Vec8Scores> | null = null;
+
+/** A vault with fast-search tables answers a search, the full scan it may fall back to included, from one snapshot. Any other vault runs as it always did. */
+function inVec8Snapshot<T>(db: Database, run: () => T): T {
+  return vec8TablesExist(db) ? db.transaction(run)() : run();
+}
+
+/**
+ * Run `search` on this snapshot's scores. Must be called inside a read transaction. Null: the full scan has to answer; `onFault` is
+ * told the stored vector that made it so, if one did. "late" also when the full scan would have to start after the deadline.
+ */
+function withVec8Scores<T>(db: Database, embedding: Float32Array, deadline: MonoDeadline | undefined, onFault: (hashSeq: string) => void, search: (scores: Vec8Scores) => T): T | "late" | null {
+  if (!db.inTransaction || !vec8TablesExist(db)) return null;              // tables made since inVec8Snapshot looked: next time
+  const meta = readUsableVec8(db, embedding.length);
+  const found = meta && tryVec8Scores(db, meta, embedding, deadline, onFault, search);
+  return found ?? (deadline !== undefined && isExpired(deadline) ? "late" : null);
+}
+
+function readUsableVec8(db: Database, dims: number): Vec8Meta | null {
+  try { return usableVec8(db, dims); } catch (e) { warnVec8Failure(e); return null; }
+}
+
+function warnVec8Failure(e: unknown): void {
+  if (vec8FailureWarned) return;
+  vec8FailureWarned = true;
+  console.error(`[clawmem] fast vector search failed (${(e as Error).message}); the full scan answers`);
+}
+
+function tryVec8Scores<T>(db: Database, meta: Vec8Meta, embedding: Float32Array, deadline: MonoDeadline | undefined, onFault: (hashSeq: string) => void, search: (scores: Vec8Scores) => T): T | "late" | null {
+  try {
+    const shared = sharedScores?.get(embedding);
+    if (shared) return search(shared);
+    const scores = scoreAll(db, meta, [embedding], { deadline });
+    return scores === "late" || scores === null ? scores : search(scores[0]!);
+  } catch (e) {
+    if (e instanceof Vec8Fault) onFault(e.hashSeq);
+    else if (e instanceof Vec8Violation) {
+      const { query, rowid } = e;
+      distrustVec8(meta);
+      queueMicrotask(() => requestVec8Audit(db, meta, query, rowid)); // after this search's transaction
+    } else warnVec8Failure(e);
+    return null;
+  }
+}
+
 // Step 1 of vector search — the expensive, off-loadable half: embed the query, guard the monotonic
 // deadline (O1), then run the SYNCHRONOUS sqlite-vec MATCH. Returns raw {hash_seq, distance} hits;
 // collection/date filtering is a Step-2 concern. Split out (BACKLOG Source 46) so the vector-query
@@ -4451,50 +4527,55 @@ export async function searchVecMatch(db: Database, query: string, model: string,
   const embedResult = await getEmbedding(query, model, true, deadline);
   if (!embedResult) return emptyVecScan();
 
-  // W1: read-path embedding-model consistency gate + dimension check via the SHARED guard
-  // (same guard the eval-only precomputed-vector entry runs — the two paths cannot diverge).
-  // On a same-dimension model swap this throws VecReadModelMismatchError rather than serving
-  // cosine-meaningless results. Cached per (db, model) — the DISTINCT runs at most once per
-  // model per process.
-  assertQueryVectorCompatible(db, embedResult.model, embedResult.embedding.length);
-
   const embedding = embedResult.embedding;
+  return inVec8Snapshot(db, () => {
+    // W1: read-path embedding-model consistency gate + dimension check via the SHARED guard
+    // (same guard the eval-only precomputed-vector entry runs — the two paths cannot diverge).
+    // On a same-dimension model swap this throws VecReadModelMismatchError rather than serving
+    // cosine-meaningless results. Cached per (db, model) — the DISTINCT runs at most once per
+    // model per process.
+    assertQueryVectorCompatible(db, embedResult.model, embedding.length);
 
-  // Guard-defect fix: the caller's Promise.race(vectorTimeout) cannot interrupt the SYNCHRONOUS
-  // sqlite-vec MATCH below (bun:sqlite blocks the event loop) and does NOT cancel this promise.
-  // If the budget already elapsed during the async embed above, bail here so a timed-out
-  // vector leg cannot resume and re-block the hook after it fell back to FTS.
-  if (deadline !== undefined && isExpired(deadline)) return emptyVecScan();
+    // Guard-defect fix: the caller's Promise.race(vectorTimeout) cannot interrupt the SYNCHRONOUS
+    // sqlite-vec MATCH below (bun:sqlite blocks the event loop) and does NOT cancel this promise.
+    // If the budget already elapsed during the async embed above, bail here so a timed-out
+    // vector leg cannot resume and re-block the hook after it fell back to FTS.
+    if (deadline !== undefined && isExpired(deadline)) return emptyVecScan();
 
-  // IMPORTANT: We use a two-step query approach here because sqlite-vec virtual tables
-  // hang indefinitely when combined with JOINs in the same query. Do NOT try to
-  // "optimize" this by combining into a single query with JOINs - it will break.
-  // See: https://github.com/tobi/qmd/pull/23
+    // IMPORTANT: We use a two-step query approach here because sqlite-vec virtual tables
+    // hang indefinitely when combined with JOINs in the same query. Do NOT try to
+    // "optimize" this by combining into a single query with JOINs - it will break.
+    // See: https://github.com/tobi/qmd/pull/23
 
-  // Step 1: Get vector matches from sqlite-vec (no JOINs allowed)
-  const matchStmt = db.prepare(`
-    SELECT hash_seq, distance
-    FROM vectors_vec
-    WHERE embedding MATCH ? AND k = ?
-  `);
-  const wanted = limit * 3;
-  let k = wanted;
-  let scan = screenVecHits(matchStmt.all(embedding, k) as { hash_seq: string; distance: unknown }[]);
-  // v0.43.7 (82.2 D4): rows whose distance is not usable can take the FIRST places of a scan
-  // (a -Infinity distance sorts first). A scan that met one rescans deeper until it holds what a healthy scan would
-  // give — inside the escalation cap and the caller's deadline. A healthy vault is scanned once, as before.
-  // The fault count and the first fault are STICKY across rounds (Codex T1 P2), as in the detailed path: a later round
-  // can return other rows (a concurrent repair between two statements) and must not erase what an earlier one met.
-  let vectorFaults = scan.vectorFaults;
-  let firstFault = scan.firstFault;
-  while (vectorFaults > 0 && scan.hits.length < wanted && scan.scanned >= k && k < VEC_ESCALATION_HARD_CAP
-    && !(deadline !== undefined && isExpired(deadline))) {
-    k = Math.min(k * 3, VEC_ESCALATION_HARD_CAP);
-    scan = screenVecHits(matchStmt.all(embedding, k) as { hash_seq: string; distance: unknown }[]);
-    vectorFaults = Math.max(vectorFaults, scan.vectorFaults);
-    firstFault ??= scan.firstFault;
-  }
-  return firstFault === undefined ? { ...scan, vectorFaults } : { ...scan, vectorFaults, firstFault };
+    // Step 1: Get vector matches from sqlite-vec (no JOINs allowed)
+    const matchStmt = db.prepare(`
+      SELECT hash_seq, distance
+      FROM vectors_vec
+      WHERE embedding MATCH ? AND k = ?
+    `);
+    const wanted = limit * 3;
+    let metFault: string | undefined;
+    const fast = withVec8Scores(db, embedding, deadline, id => { metFault = id; }, scores => nearestRows(db, embedding, scores, wanted, deadline));
+    if (fast === "late") return metFault === undefined ? emptyVecScan() : { ...emptyVecScan(), vectorFaults: 1, firstFault: metFault };
+    if (fast) return screenVecHits(fast);
+    let k = wanted;
+    let scan = screenVecHits(matchStmt.all(embedding, k) as { hash_seq: string; distance: unknown }[]);
+    // v0.43.7: rows whose distance is not usable can take the FIRST places of a scan
+    // (a -Infinity distance sorts first). A scan that met one rescans deeper until it holds what a healthy scan would
+    // give — inside the escalation cap and the caller's deadline. A healthy vault is scanned once, as before.
+    // The fault count and the first fault are STICKY across rounds, as in the detailed path: a later round
+    // can return other rows (a concurrent repair between two statements) and must not erase what an earlier one met.
+    let vectorFaults = Math.max(scan.vectorFaults, metFault === undefined ? 0 : 1);
+    let firstFault = scan.firstFault ?? metFault;
+    while (vectorFaults > 0 && scan.hits.length < wanted && scan.scanned >= k && k < VEC_ESCALATION_HARD_CAP
+      && !(deadline !== undefined && isExpired(deadline))) {
+      k = Math.min(k * 3, VEC_ESCALATION_HARD_CAP);
+      scan = screenVecHits(matchStmt.all(embedding, k) as { hash_seq: string; distance: unknown }[]);
+      vectorFaults = Math.max(vectorFaults, scan.vectorFaults);
+      firstFault ??= scan.firstFault;
+    }
+    return firstFault === undefined ? { ...scan, vectorFaults } : { ...scan, vectorFaults, firstFault };
+  });
 }
 
 // Step 2 of vector search: hydrate raw {hash_seq, distance} hits into SearchResult[] via indexed
@@ -4511,7 +4592,7 @@ export function hydrateVecResults(db: Database, vecResults: { hash_seq: string; 
   const distanceMap = screenedDistances(vecResults);
 
   // Build query for document lookup (includes fragment metadata); the filter is the shared eligibility predicate.
-  const placeholders = hashSeqs.map(() => '?').join(',');
+  const hits = vecHitJoin(db, hashSeqs);
   const pred = vecPredicateSql({ collectionId, collections, dateRange }, false);
   const docSql = `
     SELECT
@@ -4525,12 +4606,10 @@ export function hydrateVecResults(db: Database, vecResults: { hash_seq: string; 
       d.title,
       d.modified_at,
       content.doc as body
-    FROM content_vectors cv
-    ${VEC_DOC_JOIN_SQL}
-    WHERE cv.hash || '_' || cv.seq IN (${placeholders})
-      AND ${notLegacyArtifactSql("d", "content.doc")}${pred.sql}
+    ${hits.sql}
+    WHERE ${notLegacyArtifactSql("d", "content.doc")}${pred.sql}
   `;
-  const params: string[] = [...hashSeqs, ...pred.params];
+  const params: string[] = [hits.param, ...pred.params];
 
   const docRows = db.prepare(docSql).all(...params) as {
     hash_seq: string; hash: string; pos: number; filepath: string;
@@ -4667,7 +4746,7 @@ export function projectVecResults(
 
   const run = db.transaction(() => {
     // PHASE 1 — metadata + byte length only; content.doc is NEVER selected here.
-    const placeholders = hashSeqs.map(() => '?').join(',');
+    const hits = vecHitJoin(db, hashSeqs);
     const pred = vecPredicateSql({ collectionId: opts.collectionId, collections: opts.collections, dateRange: opts.dateRange }, false);
     const docSql = `
       SELECT
@@ -4681,12 +4760,10 @@ export function projectVecResults(
         d.title,
         d.modified_at,
         length(CAST(content.doc AS BLOB)) as body_bytes
-      FROM content_vectors cv
-      ${VEC_DOC_JOIN_SQL}
-      WHERE cv.hash || '_' || cv.seq IN (${placeholders})
-        AND ${notLegacyArtifactSql("d", "content.doc")}${pred.sql}
+      ${hits.sql}
+      WHERE ${notLegacyArtifactSql("d", "content.doc")}${pred.sql}
     `;
-    const params: string[] = [...hashSeqs, ...pred.params];
+    const params: string[] = [hits.param, ...pred.params];
     const docRows = db.prepare(docSql).all(...params) as {
       hash_seq: string; hash: string; pos: number; filepath: string;
       display_path: string; title: string; modified_at: string;
@@ -4883,7 +4960,7 @@ function hydrateVecResultsClassified(
 
   const hashSeqs = vecResults.map(r => r.hash_seq);
   const distanceMap = screenedDistances(vecResults);
-  const placeholders = hashSeqs.map(() => '?').join(',');
+  const hits = vecHitJoin(db, hashSeqs);
   const pred = vecPredicateSql(vecFilterOf(opts), false); // exclusions stay classified in JS below, to be counted
   const docSql = `
     SELECT
@@ -4898,12 +4975,10 @@ function hydrateVecResultsClassified(
       d.title,
       d.modified_at,
       content.doc as body
-    FROM content_vectors cv
-    ${VEC_DOC_JOIN_SQL}
-    WHERE cv.hash || '_' || cv.seq IN (${placeholders})
-      AND ${notLegacyArtifactSql("d", "content.doc")}${pred.sql}
+    ${hits.sql}
+    WHERE ${notLegacyArtifactSql("d", "content.doc")}${pred.sql}
   `;
-  const params: string[] = [...hashSeqs, ...pred.params];
+  const params: string[] = [hits.param, ...pred.params];
 
   const docRows = db.prepare(docSql).all(...params) as {
     hash_seq: string; hash: string; pos: number; collection: string; filepath: string;
@@ -4963,6 +5038,7 @@ function legacyVecDetailed(
   opts: VecSearchDetailedOpts,
   tableRows: number,
   phase?: (p: string) => void, // the capability fallback's checkpoints; unfiltered calls pass none
+  fast: { rows?: { hash_seq: string; distance: number }[] | null; metFault?: string } = {}, // what the fast route found: the first round's rows, or the fault it gave up at (unfiltered calls only)
 ): { result: VecSearchDetailedResult; rounds: number; cut: boolean } {
   const exclude = new Set(opts.excludeCollections ?? []);
   const hardCap = opts.escalationCap ?? VEC_ESCALATION_HARD_CAP;
@@ -4972,8 +5048,8 @@ function legacyVecDetailed(
 
   let k = Math.min(limit * 3, effectiveCap);
   let scan = emptyVecScan();
-  let vectorFaults = 0;
-  let firstFault: string | undefined;
+  let vectorFaults = fast.metFault === undefined ? 0 : 1;
+  let firstFault = fast.metFault;
   let classified: ReturnType<typeof hydrateVecResultsClassified> = { results: [], allowedDocs: 0, excludedDocsSeen: 0 };
   let rounds = 0;
   let cut = false;
@@ -4991,7 +5067,7 @@ function legacyVecDetailed(
   // the UNFILTERED row count.
   const filteringActive = exclude.size > 0 || !!opts.observationsOnly;
   for (;;) {
-    scan = screenVecHits(matchStmt.all(queryVec.embedding, k) as { hash_seq: string; distance: unknown }[]);
+    scan = screenVecHits(rounds === 0 && fast.rows ? fast.rows : matchStmt.all(queryVec.embedding, k) as { hash_seq: string; distance: unknown }[]);
     vectorFaults = Math.max(vectorFaults, scan.vectorFaults);
     firstFault ??= scan.firstFault;
     rounds++;
@@ -5202,22 +5278,25 @@ function vecEligibleSet(db: Database, opts: VecSearchDetailedOpts): Map<string, 
   return byHash;
 }
 
+/** E as vec0 rowids: what the fast route asks for when a filter turns out to be narrow. */
+function vecEligibleRowids(db: Database, opts: VecSearchDetailedOpts): number[] {
+  const pred = vecPredicateSql(vecFilterOf(opts), true);
+  return (db.prepare(`
+    SELECT r.rowid AS rowid FROM (
+      SELECT DISTINCT cv.hash AS hash, cv.seq AS seq
+      FROM content_vectors cv
+      ${VEC_DOC_JOIN_SQL}
+      WHERE ${notLegacyArtifactSql("d", "content.doc")}${pred.sql}
+    ) e CROSS JOIN vectors_vec_rowids r ON r.id = e.hash || '_' || e.seq
+  `).all(...pred.params) as { rowid: number }[]).map(r => r.rowid);
+}
+
 /** One E round's hydration, metadata only (bodies come once, for the kept documents): the hits'
- * fragments joined to their documents under the SAME predicate as E, in the leg's snapshot. The join is
- * VEC_DOC_JOIN_SQL's, written out with a fixed order: the hit list drives (CROSS JOIN) and each hit's
- * documents come from the hash index (INDEXED BY, when the vault has it) — ClawMem keeps no planner
- * statistics, and the default plan scanned the whole hit list once per fragment of the filtered collection. */
+ * fragments joined to their documents under the SAME predicate as E, in the leg's snapshot. */
 function hydrateVecERound(db: Database, hits: { hash_seq: string }[], opts: VecSearchDetailedOpts): VecERow[] {
   if (hits.length === 0) return [];
   const pred = vecPredicateSql(vecFilterOf(opts), true);
-  // Every writable open creates idx_documents_hash; a read-only open of an older vault may lack it, and a
-  // hint naming a missing index is an SQL error, so the hint is added only when the index exists.
-  const hashIndexHint = db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_documents_hash'`).get()
-    ? " INDEXED BY idx_documents_hash" : "";
-  const pairs = JSON.stringify(hits.map(h => {
-    const cut = h.hash_seq.lastIndexOf("_");
-    return [h.hash_seq.slice(0, cut), Number(h.hash_seq.slice(cut + 1))];
-  }));
+  const join = vecHitJoin(db, hits.map(h => h.hash_seq));
   return db.prepare(`
     SELECT
       cv.hash || '_' || cv.seq AS hash_seq,
@@ -5227,12 +5306,9 @@ function hydrateVecERound(db: Database, hits: { hash_seq: string }[], opts: VecS
       d.collection || '/' || d.path AS display_path,
       d.title,
       d.modified_at
-    FROM json_each(?) j
-    CROSS JOIN content_vectors cv ON cv.hash = json_extract(j.value, '$[0]') AND cv.seq = json_extract(j.value, '$[1]')
-    CROSS JOIN documents d${hashIndexHint} ON d.hash = cv.hash AND d.active = 1 AND d.invalidated_at IS NULL
-    CROSS JOIN content ON content.hash = d.hash
+    ${join.sql}
     WHERE ${notLegacyArtifactSql("d", "content.doc")}${pred.sql}
-  `).all(pairs, ...pred.params) as VecERow[];
+  `).all(join.param, ...pred.params) as VecERow[];
 }
 
 /**
@@ -5269,8 +5345,8 @@ function vecSearchCore(
     // every round sees: round 1's "whole table seen" test cannot act on a stale count.
     vecPhase("begin");
     assertQueryVectorCompatible(db, queryVec.endpointModel, queryVec.embedding.length);
-    const tableRows = (db.prepare(`SELECT count(*) as c FROM vectors_vec`).get() as { c: number }).c;
-    if (tableRows === 0 || limit <= 0) return { results: [], degraded: false, scannedFragments: 0, excludedDocsSeen: 0, vectorFaults: 0 };
+    const nothing: VecSearchDetailedResult = { results: [], degraded: false, scannedFragments: 0, excludedDocsSeen: 0, vectorFaults: 0 };
+    if (limit <= 0) return nothing;
     let rounds = 0;
     let scanned = 0;
     let invariantDrops = 0;
@@ -5283,8 +5359,12 @@ function vecSearchCore(
       vectorFaults += scan.vectorFaults;
       firstFault ??= scan.firstFault;
     };
-    const faultFields = (): { vectorFaults: number; firstFault?: string } =>
-      firstFault === undefined ? { vectorFaults } : { vectorFaults, firstFault };
+    /** A fault the fast route gave up at. The rounds that follow usually meet it again and count it; when they do not, it still counts. */
+    let metFault: string | undefined;
+    const faultFields = (): { vectorFaults: number; firstFault?: string } => {
+      const first = firstFault ?? metFault;
+      return first === undefined ? { vectorFaults } : { vectorFaults: Math.max(vectorFaults, 1), firstFault: first };
+    };
     /** Screen one MATCH's rows; also name every faulted id (VecScan names only the first). */
     const screenRound = (rows: { hash_seq: string; distance: unknown }[]): { scan: VecScan; faulted: string[] } => {
       const scan = screenVecHits(rows);
@@ -5351,7 +5431,7 @@ function vecSearchCore(
       });
       // After the final hydration: a leg that finished late is marked, its documents kept. A leg that met
       // faults is marked `vector-fault` when no other reason applies; `vectorFaults` carries the count either way.
-      const degradedReason = reason ?? (expired() ? "deadline" : vectorFaults > 0 ? "vector-fault" : undefined);
+      const degradedReason = reason ?? (expired() ? "deadline" : faultFields().vectorFaults > 0 ? "vector-fault" : undefined);
       return {
         results: [...prefix, ...eResults].slice(0, limit),
         degraded: degradedReason !== undefined,
@@ -5363,6 +5443,22 @@ function vecSearchCore(
         ...faultFields(),
       };
     };
+
+    // On a large vault the derived 8-bit tables answer both modes: the nearest documents that pass, each by its best
+    // fragment, exactly as the rounds below would hold them. Null: the rounds run, in this same snapshot.
+    const fast: FilteredWalk<VecERow> | "late" | null = opts.escalationCap === undefined && vec8TablesExist(db)
+      ? withVec8Scores(db, queryVec.embedding, deadline, id => { metFault = id; }, scores => nearestDocumentsIn(db, queryVec.embedding, scores, limit,
+        hits => hydrateVecERound(db, hits, opts), () => vecEligibleRowids(db, opts), deadline))
+      : null;
+    if (fast === "late") return finish("deadline");
+    if (fast) {
+      held.push(...fast.documents);
+      rounds = fast.rounds;
+      scanned = fast.walked;
+      return finish(fast.late ? "deadline" : undefined);
+    }
+    const tableRows = (db.prepare(`SELECT count(*) as c FROM vectors_vec`).get() as { c: number }).c;
+    if (tableRows === 0) return nothing;
 
     if (mode === "exclusion-only") {
       const exclude = new Set(opts.excludeCollections ?? []);
@@ -5381,7 +5477,7 @@ function vecSearchCore(
       // and is neither filled nor exhausted continues in E, like any other underfilled round 1.
       if (classified.allowedDocs >= limit || scan1.scanned < k || k >= tableRows) {
         if (expired()) return { results: classified.results, degraded: true, degradedReason: "deadline", scannedFragments: scan1.scanned, excludedDocsSeen: classified.excludedDocsSeen, rounds: 1, invariantDrops: 0, ...faultFields() };
-        if (vectorFaults > 0) return { results: classified.results, degraded: true, degradedReason: "vector-fault", scannedFragments: scan1.scanned, excludedDocsSeen: classified.excludedDocsSeen, ...faultFields() };
+        if (faultFields().vectorFaults > 0) return { results: classified.results, degraded: true, degradedReason: "vector-fault", scannedFragments: scan1.scanned, excludedDocsSeen: classified.excludedDocsSeen, ...faultFields() };
         return { results: classified.results, degraded: false, degradedReason: undefined, scannedFragments: scan1.scanned, excludedDocsSeen: classified.excludedDocsSeen, vectorFaults: 0 };
       }
       rounds = 1;
@@ -5502,11 +5598,18 @@ export function searchVecDetailedWithVector(
   const positive = effectiveFilter(vecFilterOf(opts)) || !!opts.observationsOnly;
   const exclusionOnly = !positive && (opts.excludeCollections?.length ?? 0) > 0;
   if (!positive && !exclusionOnly) {
-    // Unfiltered: today's single round, unchanged.
-    assertQueryVectorCompatible(db, queryVec.endpointModel, queryVec.embedding.length);
-    const tableRows = (db.prepare(`SELECT count(*) as c FROM vectors_vec`).get() as { c: number }).c;
-    if (tableRows === 0) return empty;
-    return legacyVecDetailed(db, queryVec, limit, opts, tableRows).result;
+    // Unfiltered: today's single round, unchanged; its rows come from the fast route where there is one.
+    return inVec8Snapshot(db, () => {
+      assertQueryVectorCompatible(db, queryVec.endpointModel, queryVec.embedding.length);
+      const depth = Math.min(limit * 3, opts.escalationCap ?? VEC_ESCALATION_HARD_CAP);
+      let metFault: string | undefined;
+      const rows = withVec8Scores(db, queryVec.embedding, opts.deadline, id => { metFault = id; }, scores => nearestRows(db, queryVec.embedding, scores, depth, opts.deadline));
+      if (rows === "late") return metFault === undefined ? empty : { ...empty, degraded: true, degradedReason: "vector-fault", vectorFaults: 1, firstFault: metFault };
+      // The count only bounds the depth of a full scan; the fast rows are in hand.
+      const tableRows = rows ? Number.MAX_SAFE_INTEGER : (db.prepare(`SELECT count(*) as c FROM vectors_vec`).get() as { c: number }).c;
+      if (tableRows === 0) return empty;
+      return legacyVecDetailed(db, queryVec, limit, opts, tableRows, undefined, { rows, metFault }).result;
+    });
   }
 
   // A filtered leg whose deadline passed before its transaction opens runs no round.
@@ -5551,6 +5654,68 @@ export async function searchVecDetailed(
   const det = await searchVecDetailedInner(db, query, model, limit, opts);
   const healthFaults = healthFaultsFor(db);
   return healthFaults > 0 ? { ...det, healthFaults } : det;       // absent when 0: a healthy vault's result is unchanged
+}
+
+/** One search of a call that makes several. */
+export interface VecLeg { query: string; limit: number; opts: VecSearchDetailedOpts }
+
+/**
+ * Several detailed searches of one call. The returned function gives leg `i` what `searchVecDetailed` would, its error included.
+ *
+ * On a large vault with fast-search tables all texts are embedded first, and then scored in ONE pass over the vectors and
+ * ranked one after the other in one snapshot: reading the vectors is most of a search's time. Otherwise nothing happens here, and
+ * each leg is searched when it is asked for.
+ */
+export async function searchVecDetailedLegs(db: Database, legs: VecLeg[], model: string): Promise<(i: number) => Promise<VecSearchDetailedResult>> {
+  const alone = (i: number) => searchVecDetailed(db, legs[i]!.query, model, legs[i]!.limit, legs[i]!.opts);
+  // A leg with a deadline keeps it to itself: a pass for all of them would spend it on the others.
+  let timed = false;
+  for (let i = 0; i < legs.length; i++) if (legs[i]!.opts.deadline !== undefined) timed = true;
+  if (legs.length < 2 || timed || !vec8TablesExist(db)) return alone;
+  const dims = getVecTableDim(db);
+  if (dims === null || !readUsableVec8(db, dims)) return alone;
+
+  type Embedded = { vector: { embedding: Float32Array; endpointModel: string } | null } | { error: unknown };
+  const embedded = new Map<string, Embedded>();
+  for (let i = 0; i < legs.length; i++) {
+    const { query } = legs[i]!;
+    if (embedded.has(query)) continue;
+    try {
+      const got = await getEmbedding(query, model, true);
+      embedded.set(query, { vector: got && { embedding: got.embedding, endpointModel: got.model } });
+    } catch (error) {
+      embedded.set(query, { error });
+    }
+  }
+  const outcomes = db.transaction(() => {
+    const queries = [...embedded.values()].flatMap(e => "vector" in e && e.vector ? [e.vector.embedding] : []);
+    try {
+      const meta = queries.length > 0 ? readUsableVec8(db, queries[0]!.length) : null;
+      const scores = meta && scoreAll(db, meta, queries);
+      if (scores && scores !== "late") sharedScores = new Map(queries.map((q, n) => [q, scores[n]!]));
+    } catch { /* each leg scores for itself below, and reports what it meets */ }
+    try {
+      const healthFaults = healthFaultsFor(db);
+      return legs.map((leg): { result: VecSearchDetailedResult } | { error: unknown } => {
+        const text = embedded.get(leg.query)!;
+        if ("error" in text) return text;
+        try {
+          const det: VecSearchDetailedResult = text.vector ? searchVecDetailedWithVector(db, text.vector, leg.limit, leg.opts)
+            : { results: [], degraded: false, scannedFragments: 0, excludedDocsSeen: 0, vectorFaults: 0 };
+          return { result: healthFaults > 0 ? { ...det, healthFaults } : det };
+        } catch (error) {
+          return { error };
+        }
+      });
+    } finally {
+      sharedScores = null;
+    }
+  })();
+  return async (i) => {
+    const outcome = outcomes[i]!;
+    if ("error" in outcome) throw outcome.error;
+    return outcome.result;
+  };
 }
 
 async function searchVecDetailedInner(

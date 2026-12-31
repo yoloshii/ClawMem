@@ -140,6 +140,12 @@ export function storedVector(blob: unknown, expectedDim: number | undefined, ctx
   return f32;
 }
 
+/** A float32 column that is NOT a vector (the per-row factors of the 8-bit tables, vec8.ts): decoded, nothing judged. */
+export function storedFloats(blob: Uint8Array): Float32Array {
+  const aligned = blob.byteOffset % 4 === 0 ? blob : blob.slice();
+  return new Float32Array(aligned.buffer, aligned.byteOffset, aligned.byteLength >> 2);
+}
+
 /**
  * The one predicate for a distance sqlite-vec returned: a finite number in [-1e-4, 2 + 1e-4], clamped into [0, 2].
  * Anything else — NULL, NaN, an infinity, a finite value outside the interval — is a FAULT (`null`).

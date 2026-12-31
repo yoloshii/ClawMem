@@ -1,6 +1,6 @@
 # Upgrading ClawMem
 
-Guide for upgrading between released versions. Current: **v0.48.0**.
+Guide for upgrading between released versions. Current: **v0.49.0**.
 
 ClawMem upgrades are designed to be drop-in: pull the new version, restart any long-lived processes, and the SQLite schema auto-migrates on first open. This guide documents per-version specifics for upgrades that have additional considerations beyond the quick path below.
 
@@ -59,6 +59,23 @@ docker compose up -d reranker                      # /v1/rerank on :8090
 **Already on the sidecar?** It stays correct, and nothing requires a change. The Q8_0 GGUF frees about 3 GB of VRAM, is somewhat slower per document, and ranked like the sidecar in a side-by-side comparison ([measurements](inference-services.md#zerank-2-reranker-the-q8_0-gguf-or-the-bf16-sidecar)). To switch, stop the sidecar (`docker compose stop reranker`; its `unless-stopped` policy keeps it down across reboots), start the GGUF on `:8090`, and run `clawmem rerank-health`.
 
 `CLAWMEM_RERANK_URL` already points at `:8090`, so nothing else changes. **zembed-1** (embedding) and **qwen3-reranker-0.6B** (default reranker) are unaffected. See [`extras/rerankers/zerank-2-seq/`](../../extras/rerankers/zerank-2-seq/) for details. zerank-2 has been Apache-2.0 since 2026-07-24, so commercial use is allowed.
+
+---
+
+## v0.49.0: fast vector search on a large vault
+
+No re-embed. Restart `clawmem watch`, `clawmem serve` and your MCP clients.
+
+- **Vectors under 512 MB:** nothing is created, and searches work as before.
+- **Over 512 MB:** the watcher builds an 8-bit copy of the vectors in two new tables of the vault, `vec8_meta` and `vec8_block`. Leave free
+  disk space of a quarter of the vectors' size, and as much again for a while if something reads the vault for a long time during the
+  build. Backups of the vault grow by the same quarter. `clawmem doctor` prints `Fast-search tables: …` with the state.
+- Without a watcher, `clawmem embed` builds it at the end of a run that had something to embed, or run [`clawmem repair vec8`](../reference/cli.md#repair-vec8).
+- An older ClawMem that shares the vault ignores the tables and can go on embedding into it: vectors it adds or replaces are found.
+- To do without: set `CLAWMEM_VEC8=off` in every process, then run `clawmem repair vec8` once to empty the tables. SQLite uses the freed space
+  again but does not give it back to the disk; `VACUUM` does.
+
+**Rolling back** to v0.48.0 is safe. The tables stay behind and are not used.
 
 ---
 

@@ -819,10 +819,15 @@ This is the recommended entry point for ALL memory queries.`,
         for (const r of initialFts) docidMap.set(r.filepath, r.docid);
         rankedLists.push(initialFts.map(r => ({ file: r.filepath, displayPath: r.displayPath, title: r.title, body: r.body || "", score: r.score })));
       }
+      // The texts that go to the vectors, each once: the original query, then the vec and hyde expansions. A repeat would only
+      // add the same list again. They are searched together: on a large vault that is one pass over the vectors.
+      const vectorTexts = hasVectors ? [query, ...expanded.filter(eq => eq.type !== "lex").map(eq => eq.query)]
+        .filter((text, i, all) => all.findIndex(other => other.trim() === text.trim()) === i) : [];
+      const vectorSearch = await store.searchVecDetailedLegs(vectorTexts.map(text => ({ query: text, limit: 20, opts: { collections, dateRange, excludeCollections: excl } })), DEFAULT_EMBED_MODEL);
       if (hasVectors) {
         // v0.43.7 (82.2 D4): each vector leg embeds its own text. A leg whose query vector was refused is dropped
         // alone and listed; every other error leaves this handler as it did before.
-        const det = await vectorLeg("vector:original", () => store.searchVecDetailed(query, DEFAULT_EMBED_MODEL, 20, { collections, dateRange, excludeCollections: excl }));
+        const det = await vectorLeg("vector:original", () => vectorSearch(0));
         if (det && det.results.length > 0) {
           for (const r of det.results) docidMap.set(r.filepath, r.docid);
           rankedLists.push(det.results.map(r => ({ file: r.filepath, displayPath: r.displayPath, title: r.title, body: r.body || "", score: r.score })));
@@ -831,11 +836,9 @@ This is the recommended entry point for ALL memory queries.`,
       // Lists contributed by the original query — these get the 2× RRF weight.
       const numOriginalLists = rankedLists.length;
 
-      // Typed expansions — route by type: lex → FTS, vec/hyde → vector. A vector-leg text already
-      // embedded this call (the original query or an earlier expansion) is not embedded again:
-      // each filtered leg costs a full E pass, and a repeat only re-adds the same list.
-      const embeddedTexts = new Set<string>(hasVectors ? [query.trim()] : []);
+      // Typed expansions — route by type: lex → FTS, vec/hyde → vector (each text once, see vectorTexts).
       let expansionIdx = 0;
+      let nextVectorText = 1;
       for (const eq of expanded) {
         if (eq.type === 'lex') {
           const ftsResults = store.searchFTS(eq.query, 20, undefined, collections, dateRange, excl);
@@ -843,9 +846,9 @@ This is the recommended entry point for ALL memory queries.`,
             for (const r of ftsResults) docidMap.set(r.filepath, r.docid);
             rankedLists.push(ftsResults.map(r => ({ file: r.filepath, displayPath: r.displayPath, title: r.title, body: r.body || "", score: r.score })));
           }
-        } else if (hasVectors && !embeddedTexts.has(eq.query.trim())) {
-          embeddedTexts.add(eq.query.trim());
-          const det = await vectorLeg(`vector:expansion${expansionIdx}`, () => store.searchVecDetailed(eq.query, DEFAULT_EMBED_MODEL, 20, { collections, dateRange, excludeCollections: excl }));
+        } else if (vectorTexts[nextVectorText] === eq.query) {
+          const leg = nextVectorText++;
+          const det = await vectorLeg(`vector:expansion${expansionIdx}`, () => vectorSearch(leg));
           if (det && det.results.length > 0) {
             for (const r of det.results) docidMap.set(r.filepath, r.docid);
             rankedLists.push(det.results.map(r => ({ file: r.filepath, displayPath: r.displayPath, title: r.title, body: r.body || "", score: r.score })));

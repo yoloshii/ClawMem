@@ -14,15 +14,21 @@
  */
 import { existsSync } from "node:fs";
 import { openDatabase } from "./sqlite-guard.ts";
+import { vec8Off } from "./vec8.ts";
 
 declare const self: Worker;                             // the global scope of a reader thread
 
 /** `substr` loads the whole BLOB; `length` alone is answered from the row header and would read none of it. */
-const READ_CHUNK_SQL = `SELECT length(vectors) AS bytes, substr(vectors, -1) AS last FROM vectors_vec_vector_chunks00 WHERE _rowid_ = ?`;
+const READ_SQL = {
+  chunk: `SELECT length(vectors) AS bytes, substr(vectors, -1) AS last FROM vectors_vec_vector_chunks00 WHERE _rowid_ = ?`,
+  /** The 8-bit copy a large vault is searched by (vec8.ts), where there is one. The loaded row includes its small columns. */
+  block: `SELECT length(v) AS bytes, substr(v, -1) AS last FROM vec8_block WHERE id = ?`,
+};
 /** The rest of what a scan reads for every chunk: its row ids and its map of used slots. */
 const READ_MAPS_SQL = `SELECT count(substr(validity, -1)) + count(substr(rowids, -1)) AS n FROM vectors_vec_chunks`;
 
-type Job = { dbPath: string; ids: number[]; next: SharedArrayBuffer };
+type Part = { kind: keyof typeof READ_SQL; id: number };
+type Job = { dbPath: string; parts: Part[]; next: SharedArrayBuffer };
 type Reply = { chunks: number; bytes: number } | { error: string };
 
 function open(dbPath: string) {
@@ -35,10 +41,11 @@ function readChunks(job: Job): Reply {
   const db = open(job.dbPath);
   try {
     const next = new Int32Array(job.next);
-    const read = db.prepare(READ_CHUNK_SQL);
+    const read = { chunk: db.prepare(READ_SQL.chunk), block: job.parts.some(p => p.kind === "block") ? db.prepare(READ_SQL.block) : null };
     let chunks = 0, bytes = 0;
-    for (let i = Atomics.add(next, 0, 1); i < job.ids.length; i = Atomics.add(next, 0, 1)) {
-      const row = read.get(job.ids[i]!) as { bytes: number } | null; // null: a chunk deleted since the list was made
+    for (let i = Atomics.add(next, 0, 1); i < job.parts.length; i = Atomics.add(next, 0, 1)) {
+      const part = job.parts[i]!;
+      const row = read[part.kind]!.get(part.id) as { bytes: number } | null; // null: deleted since the list was made
       if (row) { chunks++; bytes += row.bytes; }
     }
     return { chunks, bytes };
@@ -52,20 +59,25 @@ async function main(dbPath: string, readers: number): Promise<Reply> {
   const hold = process.env.CLAWMEM_TEST_PREWARM_HOLD;
   while (hold && existsSync(hold)) await Bun.sleep(20);
   const db = open(dbPath);
-  let ids: number[];
+  let parts: Part[];
   try {
     if (!db.prepare(`SELECT 1 FROM sqlite_master WHERE name = 'vectors_vec'`).get()) return { chunks: 0, bytes: 0 };
-    ids = (db.prepare(`SELECT _rowid_ AS id FROM vectors_vec_vector_chunks00`).all() as { id: number }[]).map(r => r.id);
+    const list = (kind: Part["kind"], sql: string): Part[] => (db.prepare(sql).all() as { id: number }[]).map(r => ({ kind, id: r.id }));
+    // The 8-bit blocks first: every search reads all of them, and only a few of the stored vectors.
+    parts = [
+      ...(!vec8Off() && db.prepare(`SELECT 1 FROM sqlite_master WHERE name = 'vec8_block'`).get() ? list("block", `SELECT id FROM vec8_block`) : []),
+      ...list("chunk", `SELECT _rowid_ AS id FROM vectors_vec_vector_chunks00`),
+    ];
     db.prepare(READ_MAPS_SQL).get();
   } finally {
     db.close();
   }
   const next = new SharedArrayBuffer(4);
-  const replies = await Promise.all(Array.from({ length: Math.min(readers, ids.length) }, () => new Promise<Reply>((resolve) => {
+  const replies = await Promise.all(Array.from({ length: Math.min(readers, parts.length) }, () => new Promise<Reply>((resolve) => {
     const worker = new Worker(import.meta.path);
     worker.onmessage = (e: MessageEvent) => resolve(e.data as Reply);
     worker.onerror = (e: ErrorEvent) => resolve({ error: e.message });
-    worker.postMessage({ dbPath, ids, next } satisfies Job);
+    worker.postMessage({ dbPath, parts, next } satisfies Job);
   })));
   let chunks = 0, bytes = 0;
   for (const r of replies) {

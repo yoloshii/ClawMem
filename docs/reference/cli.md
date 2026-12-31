@@ -310,6 +310,23 @@ by `--limit`, a refused or failed run. Exit 2: usage.
 Order after an upgrade: restart the long-running processes, then `clawmem repair vectors --run`, then
 `clawmem embed` (it embeds the affected documents again — the whole document, not one fragment), then `build_graphs`.
 
+## Repair vec8
+
+Since v0.49.0. Empties the 8-bit copy of the vectors that a large vault is searched by, and builds it again ([what it is](../concepts/architecture.md#fast-vector-search-on-a-large-vault-v0490)).
+
+```bash
+clawmem repair vec8
+```
+
+You need it when `clawmem doctor` says the tables are `not used` because their check failed. Everything else (new vectors, deleted ones, an `embed --force`, a damaged vector you have
+repaired) the watcher and `clawmem embed` follow by themselves. It changes no stored vector and no document. Searches read the full vectors while it runs. Interrupted, it goes on at the next run
+of the watcher or of `clawmem embed`. With `CLAWMEM_VEC8=off` it only empties the tables.
+
+Exit 0: the new copy is in use, or the vault is not to have one (under the size threshold, or switched off). Exit 1: neither; the line says why. The build failed, the new copy did not pass its check, or
+something else was at work on the vault (`busy`, `taken-over`): run it again later.
+
+---
+
 ## Repair notes
 
 Since v0.45.0. Replaces what v0.44 and earlier stored when the model gave back the example values of a prompt ([why](../guides/inference-services.md#a-mem-notes-and-links)).
