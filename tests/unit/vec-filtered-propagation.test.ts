@@ -171,7 +171,12 @@ describe("a degraded vector leg reaches every public surface", () => {
     expect(noteOf(causal)).toContain(NOTE);
     const complex = await mcp("memory_retrieve", { query: WHY_QUERY, mode: "complex", limit: 3, compact: true });
     expect(complex.structuredContent!.degraded).toBe(true);
-    expect(complex.structuredContent!.degradedLegs).toEqual([{ leg: "complex:clause1:vector", reason: "vec-capability" }]);
+    expect(complex.structuredContent!.degradedLegs).toEqual([
+      // The first clause is a graph clause: it runs the causal pipeline, whose vector legs report for themselves.
+      { leg: "complex:clause0:graph:vector", reason: "vec-capability" },
+      { leg: "complex:clause0:graph:observation-vector", reason: "vec-capability" },
+      { leg: "complex:clause1:vector", reason: "vec-capability" },
+    ]);
     expect(noteOf(complex)).toContain(NOTE);
   });
 

@@ -175,7 +175,8 @@ Query + optional intent
 Query -> intent classification (WHY/WHEN/ENTITY/WHAT)
   -> BM25 + Vector (intent-weighted RRF: BM25 for WHEN, vector for WHY)
   -> Graph traversal (WHY/ENTITY; multi-hop over memory_relations; outbound all edge types, inbound semantic+entity)
-  -> cross-encoder rerank (200-char ctx) -> composite scoring
+  -> one 0..1 score per document (better of direct and graph evidence) -> cross-encoder rerank of the best 30 (200-char ctx)
+  -> rerank blend as in `query` (0.9 + 0.1; v0.48.0) -> composite scoring
 ```
 
 **MPFP fusion is max-score, NOT RRF.** The graph stage runs meta-path patterns (`[semantic,causal]`, `[entity,temporal]`, …) via Forward Push (α=0.15) and fuses by max-score ("best supporting path wins"), because propagation magnitude carries signal. This is distinct from the *outer* retrieval, which DOES fuse BM25+vector via RRF — two layers, two fusion rules, by design.

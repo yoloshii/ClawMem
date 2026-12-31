@@ -264,6 +264,9 @@ export type QueryClause = {
   priority: 1 | 2 | 3 | 4 | 5;
 };
 
+/** The example value in the decomposition prompt. */
+const EXAMPLE_SUB_QUERY = "sub-query text";
+
 /**
  * Decompose a complex query into multiple typed retrieval clauses.
  * Uses heuristics first, LLM only for genuinely ambiguous multi-topic queries.
@@ -311,7 +314,7 @@ export async function decomposeQuery(
 ${contextBlock}
 Query: "${query}"
 
-Return JSON array: [{"query": "sub-query text", "type": "bm25|vector|graph", "priority": 1-5}]
+Return JSON array: [{"query": "${EXAMPLE_SUB_QUERY}", "type": "bm25|vector|graph", "priority": 1-5}]
 Rules:
 - type "graph" for causal/entity questions (why, who, relationships)
 - type "bm25" for keyword-specific factual lookups
@@ -327,14 +330,19 @@ Return ONLY the JSON array. /no_think`;
       if (jsonMatch) {
         const parsed = JSON.parse(jsonMatch[0]) as QueryClause[];
         if (Array.isArray(parsed) && parsed.length >= 1 && parsed.length <= 4) {
-          return parsed
-            .filter(c => c.query && c.type && c.priority)
+          // A small model often sends the prompt's example back. That is no part of the question, unless the question has
+          // the same words; with nothing else in the reply, the whole question is searched below.
+          const asked = query.toLowerCase().includes(EXAMPLE_SUB_QUERY);
+          const isExample = (part: unknown) => !asked && String(part).trim().toLowerCase() === EXAMPLE_SUB_QUERY;
+          const clauses = parsed
+            .filter(c => c.query && c.type && c.priority && !isExample(c.query))
             .map(c => ({
               type: ['bm25', 'vector', 'graph'].includes(c.type) ? c.type : 'bm25',
               query: c.query,
               collections: c.collections,
               priority: Math.min(5, Math.max(1, c.priority)) as 1 | 2 | 3 | 4 | 5,
             }));
+          if (clauses.length > 0) return clauses;
         }
       }
     }

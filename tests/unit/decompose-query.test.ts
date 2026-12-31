@@ -73,6 +73,35 @@ describe("decomposeQuery", () => {
     expect(clauses.length).toBeGreaterThanOrEqual(2);
   });
 
+  const multiTopic = "what decisions did we make about auth and what tools were used";
+  const replying = (clauses: unknown) => {
+    const llm = createMockLLM();
+    llm.generate.mockImplementation(async () => ({ text: `\`\`\`json\n${JSON.stringify(clauses)}\n\`\`\``, model: "mock", done: true }));
+    return llm;
+  };
+
+  it("searches the whole question when the model only sends the prompt's example back", async () => {
+    const llm = replying([{ query: " Sub-query text ", type: "bm25", priority: 1 }]);
+    const clauses = await decomposeQuery(multiTopic, llm, store.db);
+    expect(clauses.map(c => [c.type, c.query])).toEqual([["bm25", multiTopic], ["vector", multiTopic]]);
+  });
+
+  it("drops the prompt's example from a reply that also holds real parts", async () => {
+    const llm = replying([{ query: "sub-query text", type: "bm25", priority: 1 }, { query: "auth decisions", type: "graph", priority: 2 }]);
+    expect((await decomposeQuery(multiTopic, llm, store.db)).map(c => [c.type, c.query])).toEqual([["graph", "auth decisions"]]);
+  });
+
+  it("keeps a part that reads like the prompt's example when the question asks for those words", async () => {
+    const llm = replying([{ query: "sub-query text", type: "bm25", priority: 1 }, { query: "auth decisions", type: "graph", priority: 2 }]);
+    const clauses = await decomposeQuery('explain "Sub-query text" and also what we decided about auth', llm, store.db);
+    expect(clauses.map(c => c.query)).toEqual(["sub-query text", "auth decisions"]);
+  });
+
+  it("searches the whole question when no clause of the reply is complete", async () => {
+    const clauses = await decomposeQuery(multiTopic, replying([{ type: "bm25", priority: 1 }]), store.db);
+    expect(clauses.map(c => c.query)).toEqual([multiTopic, multiTopic]);
+  });
+
   it("falls back to dual-mode for medium-length single-topic queries", async () => {
     const llm = createMockLLM();
     // 7 words, no multi-topic signals

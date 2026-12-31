@@ -42,7 +42,12 @@ Graph Traversal (WHY/ENTITY only; base-eligible seeds only)
   │ Budget: 30 nodes, depth: 2, beam: 5
   │ Candidate eligibility (active, non-invalidated, time window, collection policy)
   │ enforced IN the SQL — ineligible rows never consume beam slots
-  │ Scores normalized to [0,1]
+  │
+  ▼
+One first-stage score per document, on [0,1]
+  │ the better of: direct score (fused / best fused), 0.8 · traversal, 0.75 · MPFP
+  │ 0.7 · entity neighbour, only for a document nothing else found
+  │ Sorted; the best 30 go on
   │
   ▼
 Cross-Encoder Reranking
@@ -50,10 +55,9 @@ Cross-Encoder Reranking
   │ File-keyed score join
   │
   ▼
-Position-Aware Blending
-  │ origWeight · upstream score + (1 − origWeight) · rerank
-  │ origWeight = 0.75 (top 3), 0.60 (mid), 0.40 (tail)
-  │ (intent_search keeps this curve; the query tool uses blendRerank instead)
+Blending (blendRerank, as in the query tool)
+  │ 0.9 · rerank + 0.1 · first-stage score
+  │ No usable rerank scores → the first-stage order
   │
   ▼
 Composite Scoring
@@ -85,7 +89,12 @@ When intent is WHY or ENTITY, the pipeline runs `adaptiveTraversal()`:
    - **Inbound** (target→source): semantic and entity only
 3. Beam search with query embedding as relevance signal
 4. Discovered nodes are hydrated from the database and merged with search results
-5. Scores are normalized to [0, 1] before merging
+5. Before merging, direct hits and graph scores are both brought to [0, 1] (v0.48.0). A document that only the graph found
+   scores at most 0.8, so it stands below an equally strong direct hit and above weak ones
+
+Through v0.47.2 only the graph scores were on [0, 1]. Direct hits kept their fusion scores (0.14 at best), so a graph
+neighbour outranked them by scale; documents that only MPFP or the entity stage found were appended after the sort and
+often cut before the reranker; and a rank-dependent blend gave rank 11 a larger share of its rerank score than rank 1.
 
 ## Graph edge sources
 

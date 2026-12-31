@@ -2,9 +2,9 @@
   "note": "BACKLOG 82.2, D4. What each vector call site does when the QUERY vector is refused (VecPoisonError / EmbedEnvelopeError). Per file and callee, one route per call IN SOURCE ORDER. tests/unit/vector-call-site-census.test.ts fails on a call that is not listed. The first eleven routes are the rows of the design's route table; the rest are sites that table does not name (internal compositions, the embed run, and two sites recorded as such).",
   "routes": {
     "hybrid": "REST hybrid and MCP hybrid `query`: the vector leg is empty, the lexical leg answers, the reply is marked degraded (`vector-fault`).",
-    "multi-leg": "A leg of a multi-leg query (expanded and observation legs, a `query_plan` vector clause): the refused leg is dropped alone and counted, the other legs answer, the reply is degraded when any leg was refused.",
+    "multi-leg": "A leg of a multi-leg query (expanded and observation legs, a vector clause of the plan runner behind `query_plan` and `memory_retrieve` complex): the refused leg is dropped alone and counted, the other legs answer, the reply is degraded when any leg was refused.",
     "rest-semantic": "REST `mode=semantic`: handled BEFORE the fatal rethrow; takes the lexical fallback, marked degraded. Dimension and model errors keep rethrowing.",
-    "memory-retrieve": "MCP `memory_retrieve` semantic, discovery and complex-clause paths: handled before the rethrow, then treated as each path treats a non-fatal vector error; the reply names the degraded leg (`<mode>:vector`, `vector-fault`) and scores are not labelled cosine.",
+    "memory-retrieve": "MCP `memory_retrieve` semantic, discovery and hybrid paths (discovery also when it searches the neighbours of the document the question names, through `src/find-similar.ts`): handled before the rethrow, then treated as each path treats a non-fatal vector error; the reply names the degraded leg (`<mode>:vector`, `vector-fault`) and scores are not labelled cosine.",
     "causal-anchors": "Causal retrieval's two vector-anchor lookups: the anchors come from the lexical side only, the trace records `vector-fault`, no rethrow.",
     "causal-graph-expansion": "Causal retrieval's graph expansion (it embeds the query itself): the graph legs are skipped, the fused anchors are returned, and the result is marked `graph:vector-fault`.",
     "lifecycle-discovery": "The candidate search behind `memory_forget` / `memory_pin` / `memory_snooze`: reached only when path, lexical and title found nothing; a refused query vector gives the 'vector search was unavailable' error, distinct from not-found, and nothing is changed.",
@@ -36,14 +36,20 @@
     "src/eval/vec-daemon-child.ts": {
       "searchVecMatch": ["eval-harness"]
     },
+    "src/find-similar.ts": {
+      "searchVecDetailed": ["explicit-vector"]
+    },
     "src/hooks/context-surfacing.ts": {
       "searchVecBounded": ["hooks", "hooks", "hooks"],
       "searchVecDaemonRequired": ["hooks", "hooks", "hooks"]
     },
     "src/mcp.ts": {
       "searchVecWithFaults": ["lifecycle-discovery"],
-      "searchVecDetailed": ["memory-retrieve", "memory-retrieve", "memory-retrieve", "explicit-vector", "hybrid", "multi-leg", "explicit-vector", "multi-leg"],
-      "rethrowIfFatalVectorError": ["memory-retrieve", "memory-retrieve", "memory-retrieve", "lifecycle-discovery"]
+      "searchVecDetailed": ["memory-retrieve", "memory-retrieve", "explicit-vector", "hybrid", "multi-leg"],
+      "rethrowIfFatalVectorError": ["memory-retrieve", "memory-retrieve", "lifecycle-discovery"]
+    },
+    "src/query-plan.ts": {
+      "searchVecDetailed": ["multi-leg"]
     },
     "src/server.ts": {
       "restVectorLeg": ["rest-semantic", "hybrid", "rest-semantic", "hybrid"],

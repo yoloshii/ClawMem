@@ -1,6 +1,6 @@
 # Upgrading ClawMem
 
-Guide for upgrading between released versions. Current: **v0.47.3**.
+Guide for upgrading between released versions. Current: **v0.48.0**.
 
 ClawMem upgrades are designed to be drop-in: pull the new version, restart any long-lived processes, and the SQLite schema auto-migrates on first open. This guide documents per-version specifics for upgrades that have additional considerations beyond the quick path below.
 
@@ -59,6 +59,20 @@ docker compose up -d reranker                      # /v1/rerank on :8090
 **Already on the sidecar?** It stays correct, and nothing requires a change. The Q8_0 GGUF frees about 3 GB of VRAM, is somewhat slower per document, and ranked like the sidecar in a side-by-side comparison ([measurements](inference-services.md#zerank-2-reranker-the-q8_0-gguf-or-the-bf16-sidecar)). To switch, stop the sidecar (`docker compose stop reranker`; its `unless-stopped` policy keeps it down across reboots), start the GGUF on `:8090`, and run `clawmem rerank-health`.
 
 `CLAWMEM_RERANK_URL` already points at `:8090`, so nothing else changes. **zembed-1** (embedding) and **qwen3-reranker-0.6B** (default reranker) are unaffected. See [`extras/rerankers/zerank-2-seq/`](../../extras/rerankers/zerank-2-seq/) for details. zerank-2 has been Apache-2.0 since 2026-07-24, so commercial use is allowed.
+
+---
+
+## v0.48.0: one score scale for "why", entity and multi-topic searches
+
+No schema change, no setting, no re-embed. Restart `clawmem watch`, `clawmem serve` and your MCP clients.
+
+- Results of `intent_search`, `query_plan`, `memory_retrieve` (causal and complex modes) and REST `/retrieve` with
+  `mode=causal` come in another order, and their scores are on another scale: one can be higher or lower than before. Adapt a script that
+  compares them with a fixed number.
+- `memory_retrieve` runs a multi-topic question through the same steps as `query_plan`. A "why" or "who" part then does a
+  graph search: more calls to the embedding server, and to the LLM server when the kind of question is not clear from its words. `degradedLegs` can name its legs (`complex:clause0:graph:vector`),
+  and results can carry `causal`.
+- A discovery reply can carry `reference`: the document whose neighbors it lists.
 
 ---
 

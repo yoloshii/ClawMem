@@ -108,7 +108,7 @@ Modes: `auto`, `keyword`, `semantic`, `hybrid`.
 Modes: `auto`, `keyword`, `semantic`, `causal`, `timeline`, `hybrid`.
 
 Auto-routing classifies the query (shared signal set with the MCP classifier since v0.32.0 — phrasings like "why were" and "because we" route causal on both surfaces):
-- Causal queries → the shared intent-aware causal pipeline: intent-weighted RRF anchors, a bounded one-hop causal traversal in both directions, adaptive graph traversal, MPFP, and reranking (through v0.31.0 this route was anchor-only RRF)
+- Causal queries → the shared intent-aware causal pipeline: intent-weighted RRF anchors, a bounded one-hop causal traversal in both directions, adaptive graph traversal, MPFP, and reranking (through v0.31.0 this route was anchor-only RRF; since v0.48.0 blended as in `query`, 0.9 reranker + 0.1 first stage)
 - Timeline queries → session history
 - Short keyword queries → BM25
 - Conceptual queries → vector

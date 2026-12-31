@@ -573,7 +573,7 @@ Registered by `clawmem setup mcp`. Available to any MCP-compatible client.
 
 **`intent_search` pipeline:** Query → Intent Classification → BM25 + Vector → Intent-Weighted RRF → Graph Expansion (WHY/ENTITY intents) → Cross-Encoder Reranking → Composite Scoring
 
-**`query_plan` pipeline:** Query → LLM decomposition into 2-4 typed clauses → Parallel execution (BM25/vector/graph per clause) → RRF merge across clauses → Composite scoring. Falls back to single-query for simple inputs.
+**`query_plan` pipeline:** Query → LLM decomposition into 2-4 typed clauses → Parallel execution (BM25/vector/graph per clause) → RRF merge across clauses, scaled to 0–1 → Composite scoring. `memory_retrieve` runs the same pipeline for multi-topic queries. Falls back to single-query for simple inputs.
 
 ### Multi-Graph & Causal
 

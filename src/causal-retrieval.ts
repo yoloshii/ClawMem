@@ -28,8 +28,8 @@ import { DEFAULT_EMBED_MODEL, rethrowIfFatalVectorError, assertQueryEmbedModelCo
 import { isRefusedEmbedResponse, storableVector } from "./vector-guard.ts";
 import { embedFormat, formatQueryForEmbedding, type LLM } from "./llm.ts";
 import { classifyIntent, extractTemporalConstraint, type IntentType, type IntentResult } from "./intent.ts";
-import { reciprocalRankFusion, toRanked, attachRrfScores, type RankedResult } from "./search-utils.ts";
-import { adaptiveTraversal, mergeTraversalResults, mpfpTraversal, type CandidateEligibility } from "./graph-traversal.ts";
+import { reciprocalRankFusion, toRanked, attachRrfScores, blendRerank, scaleFusedToUnit, type RankedResult } from "./search-utils.ts";
+import { adaptiveTraversal, mpfpTraversal, type CandidateEligibility } from "./graph-traversal.ts";
 import { getEntityGraphNeighbors } from "./entity.ts";
 
 // =============================================================================
@@ -98,6 +98,8 @@ export interface CausalRetrievalOptions {
   stages: CausalStages;
   budgets?: Partial<CausalBudgets>;
   baseEligibility: CandidateEligibility;
+  /** Called when the reranker gave nothing usable and the first-stage order stands. */
+  onRerankFallback?: (reason: string) => void;
   whyObservationLane: boolean;
 }
 
@@ -201,6 +203,33 @@ interface OneHopEndpoint {
   bestAnchorRank: number;
   bestWeight: number;
   associations: CausalAssociation[];
+}
+
+/** What the graph stages found, by content hash, each on 0..1. */
+export interface GraphEvidence {
+  traversal: Map<string, number>;
+  mpfp: Map<string, number>;
+  entity: Map<string, number>;
+}
+
+function keepBest(scores: Map<string, number>, hash: string, score: number): void {
+  if (score > (scores.get(hash) ?? 0)) scores.set(hash, Math.min(1, score));
+}
+
+/**
+ * One first-stage score per document: its direct score or its best graph evidence, whichever is higher. `direct` is on
+ * 0..1 (scaleFusedToUnit). The weights keep a document that only the graph found below an equal direct hit; entity
+ * neighbours count only for documents that nothing else found. Sorted, best first; on equal scores direct hits lead.
+ */
+export function mergeGraphEvidence(direct: { hash: string; score: number }[], graph: GraphEvidence): { hash: string; score: number }[] {
+  const best = new Map<string, number>();
+  const raise = (hash: string, score: number) => { if (score > (best.get(hash) ?? -1)) best.set(hash, score); };
+  for (const r of direct) raise(r.hash, r.score);
+  for (const [hash, score] of graph.traversal) raise(hash, 0.8 * score);
+  for (const [hash, score] of graph.mpfp) raise(hash, 0.75 * score);
+  const found = new Set(best.keys());
+  for (const [hash, score] of graph.entity) if (!found.has(hash)) raise(hash, 0.7 * score);
+  return [...best].map(([hash, score]) => ({ hash, score })).sort((a, b) => b.score - a.score);
 }
 
 /**
@@ -434,7 +463,10 @@ export async function runCausalRetrieval(
   // seed them, never consume their budgets, and never carry their mass (C4' one-hop fence).
   // Every leg is individually contained: an unavailable embedding service or a failed graph
   // leg degrades to the fused anchors instead of failing the whole retrieval.
-  let expanded = fused;
+  // From here on every score is on 0..1: the direct hits by the best fused score, graph evidence as mergeGraphEvidence
+  // weighs it. Traversal and MPFP still START from the seeds' fusion scores (`fused`).
+  const direct = scaleFusedToUnit(fused);
+  let expanded = direct;
   if ((stages.traversal || stages.mpfp) && (intent === "WHY" || intent === "ENTITY")) {
     let anchorEmbeddingResult: Awaited<ReturnType<LLM["embed"]>> = null;
     try {
@@ -455,7 +487,7 @@ export async function runCausalRetrieval(
       if (isRefusedEmbedResponse(e)) degraded.push(markRefusedQuery<CausalDegradedLeg>({ leg: "causal:graph", reason: "vector-fault" }));
     }
     if (anchorEmbeddingResult) {
-      let merged: { hash: string; score: number }[] = fused.map(r => ({ hash: r.hash, score: r.score }));
+      const evidence: GraphEvidence = { traversal: new Map(), mpfp: new Map(), entity: new Map() };
       // Seeds: collection policy only — every fused entry already passed its search leg's
       // time filter on the true COALESCE axis, and FTS rows don't carry authored_at, so a
       // time re-check here would fail closed on exactly the wrong rows.
@@ -475,28 +507,26 @@ export async function runCausalRetrieval(
             queryEmbedding: anchorEmbeddingResult.embedding,
             eligibility,
           });
-          merged = mergeTraversalResults(store.db, merged, traversed);
-        } catch { /* traversal leg failed — retain current results */ }
+          const best = Math.max(0, ...traversed.map(n => n.score));
+          const hashOf = store.db.prepare(`SELECT hash FROM documents WHERE id = ?`);
+          for (const node of traversed) {
+            if (node.hops === 0) continue;                             // a seed: its entry only repeats its start score
+            const doc = hashOf.get(node.docId) as { hash: string } | undefined;
+            if (doc && best > 0) keepBest(evidence.traversal, doc.hash, node.score / best);
+          }
+        } catch { evidence.traversal.clear(); /* traversal leg failed — the other legs stand */ }
       }
 
       if (stages.mpfp) {
         try {
           const mpfpNodes = mpfpTraversal(store.db, baseSeeds, intent, budgets.mpfpBudget, eligibility);
-          const maxMpfpScore = mpfpNodes.length > 0 ? Math.max(...mpfpNodes.map(n => n.score)) : 1;
-          const mpfpNormalizer = maxMpfpScore > 0 ? 1 / maxMpfpScore : 1;
+          const best = Math.max(0, ...mpfpNodes.map(n => n.score));
           for (const node of mpfpNodes) {
-            const normalizedScore = node.score * mpfpNormalizer;
+            if (!(best > 0) || !(node.propagated! > 0)) continue;      // a seed that nothing reached
             const doc = store.db.prepare(`SELECT hash FROM documents WHERE id = ? AND active = 1 AND invalidated_at IS NULL AND ${notLegacyArtifactSql("documents")} LIMIT 1`).get(node.docId) as { hash: string } | undefined;
-            if (doc) {
-              const existing = merged.find(m => m.hash === doc.hash);
-              if (existing) {
-                existing.score = Math.max(existing.score, normalizedScore * 0.9);
-              } else {
-                merged.push({ hash: doc.hash, score: normalizedScore * 0.75 });
-              }
-            }
+            if (doc) keepBest(evidence.mpfp, doc.hash, node.propagated! / best);
           }
-        } catch { /* MPFP leg failed — retain current results */ }
+        } catch { evidence.mpfp.clear(); /* MPFP leg failed — the other legs stand */ }
       }
 
       // Entity co-occurrence expansion (ENTITY intent; legacy stage, see module header)
@@ -509,20 +539,20 @@ export async function runCausalRetrieval(
           const entityNeighbors = getEntityGraphNeighbors(store.db, seedDocIds, budgets.entityLimit);
           for (const en of entityNeighbors) {
             const doc = store.db.prepare(`SELECT hash FROM documents WHERE id = ? AND active = 1 AND invalidated_at IS NULL AND ${notLegacyArtifactSql("documents")} LIMIT 1`).get(en.docId) as { hash: string } | undefined;
-            if (doc && !merged.some(m => m.hash === doc.hash)) {
-              merged.push({ hash: doc.hash, score: en.score * 0.7 });
-            }
+            if (doc) keepBest(evidence.entity, doc.hash, en.score);
           }
-        } catch { /* entity leg failed — retain current results */ }
+        } catch { evidence.entity.clear(); /* entity leg failed — the other legs stand */ }
       }
 
       // Hydrate merged results back to SearchResult format. Graph-DISCOVERED nodes (not in
       // fused) are admitted under the FULL base policy — collections AND the effective-time
       // window — never the observation exception, which applies to the anchor lane and one-hop
       // step exclusively (those entries are already in fused).
-      const fusedMap = new Map(fused.map(r => [r.hash, r]));
-      expanded = merged.map(m => {
-        const orig = fusedMap.get(m.hash);
+      // Two documents with the same content share a hash: the better-ranked one stands for both.
+      const directByHash = new Map<string, SearchResult>();
+      for (const r of direct) if (!directByHash.has(r.hash)) directByHash.set(r.hash, r);
+      expanded = mergeGraphEvidence(direct, evidence).map(m => {
+        const orig = directByHash.get(m.hash);
         if (orig) return { ...orig, score: m.score };
         const doc = hydrateByHash(store, m.hash);
         if (!doc) return null;
@@ -532,21 +562,19 @@ export async function runCausalRetrieval(
     }
   }
 
-  // Step 6: rerank top 30 and blend scores (same pattern as the pre-v0.32.0 intent_search)
+  // Step 6: rerank the best 30 and blend, as the `query` tool does: the reranker decides, the first stage breaks ties.
+  // A first-stage weight that depends on the rank (0.75 for ranks 1 to 3 down to 0.40 from rank 11, through v0.47.2)
+  // gave the LOWER ranks the larger share of their rerank score, so rank 11 passed rank 1 on equal scores.
   if (stages.rerank) {
     const toRerank = expanded.slice(0, 30);
     const rerankDocs = toRerank.map(r => ({ file: r.filepath, text: r.body?.slice(0, 200) || r.title }));
-    const reranked = await store.rerank(query, rerankDocs);
-    const rerankMap = new Map(reranked.map(r => [r.file, r.score]));
-    const rankMap = new Map(toRerank.map((r, i) => [r.filepath, i + 1]));
-    const blended = toRerank.map(r => {
-      const rerankScore = rerankMap.get(r.filepath) || 0;
-      const rank = rankMap.get(r.filepath) || toRerank.length;
-      const origWeight = rank <= 3 ? 0.75 : rank <= 10 ? 0.60 : 0.40;
-      return { ...r, score: origWeight * r.score + (1 - origWeight) * rerankScore };
-    });
-    blended.sort((a, b) => b.score - a.score);
-    expanded = blended;
+    let reranked: { file: string; score: number }[] = [];
+    try {
+      reranked = await store.rerank(query, rerankDocs);
+    } catch { /* no reranker: blendRerank keeps the first-stage order */ }
+    const byPath = new Map(toRerank.map(r => [r.filepath, r]));
+    expanded = blendRerank(toRerank.map(r => ({ file: r.filepath, score: r.score })), reranked, { onFallback: opts.onRerankFallback })
+      .map(b => ({ ...byPath.get(b.file)!, score: b.score }));
   }
 
   return { intent: intentResult, results: expanded, associations, degraded };

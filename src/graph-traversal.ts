@@ -65,6 +65,8 @@ export interface TraversalNode {
   score: number;
   hops: number;
   viaRelation?: string;
+  /** MPFP only: the part of `score` that reached the node over edges, without the share a seed keeps of its own score. */
+  propagated?: number;
 }
 
 // =============================================================================
@@ -393,6 +395,7 @@ function executeMetaPath(
   eligibility?: CandidateEligibility
 ): TraversalNode[] {
   const results = new Map<number, number>(); // docId → accumulated score
+  const arrived = new Map<number, number>(); // docId → the part of it that came over an edge
 
   // Initialize residual with anchor scores
   let residual = new Map<number, number>();
@@ -431,6 +434,7 @@ function executeMetaPath(
         // Accumulate in results (teleport portion)
         const existing = results.get(edge.docId) || 0;
         results.set(edge.docId, existing + share * alpha);
+        arrived.set(edge.docId, (arrived.get(edge.docId) || 0) + share * alpha);
       }
     }
 
@@ -446,6 +450,7 @@ function executeMetaPath(
       score,
       hops: metaPath.length,
       viaRelation: metaPath.join('→'),
+      propagated: arrived.get(docId) ?? 0,
     }))
     .sort((a, b) => b.score - a.score);
 }
@@ -503,53 +508,4 @@ export function mpfpTraversal(
   return [...fused.values()]
     .sort((a, b) => b.score - a.score)
     .slice(0, budget);
-}
-
-// =============================================================================
-// Merge Helpers
-// =============================================================================
-
-/**
- * Merge graph traversal results with original search results.
- * Returns results with both hash and score for re-integration.
- */
-export function mergeTraversalResults(
-  db: Database,
-  originalResults: { hash: string; score: number }[],
-  traversedNodes: TraversalNode[]
-): { hash: string; score: number }[] {
-  const merged = new Map<string, number>();
-
-  // Add original results
-  for (const r of originalResults) {
-    merged.set(r.hash, r.score);
-  }
-
-  // Normalize traversal scores to [0, 1] before merging (traversal uses exp() which is unbounded)
-  const maxTraversalScore = traversedNodes.length > 0
-    ? Math.max(...traversedNodes.map(n => n.score))
-    : 1;
-  const normalizer = maxTraversalScore > 0 ? 1 / maxTraversalScore : 1;
-
-  // Merge traversed nodes (boost scores slightly for multi-hop discoveries)
-  for (const node of traversedNodes) {
-    // Get hash from doc ID
-    const doc = db.prepare(`SELECT hash FROM documents WHERE id = ?`).get(node.docId) as { hash: string } | undefined;
-    if (!doc) continue;
-
-    const normalizedScore = node.score * normalizer;
-    const existing = merged.get(doc.hash);
-    if (existing !== undefined) {
-      // Document found via both direct search and traversal - boost it
-      merged.set(doc.hash, Math.max(existing, normalizedScore * 1.1));
-    } else {
-      // New document discovered via traversal
-      merged.set(doc.hash, normalizedScore * 0.8); // Slight penalty for indirect hits
-    }
-  }
-
-  // Convert back to array and sort
-  return Array.from(merged.entries())
-    .map(([hash, score]) => ({ hash, score }))
-    .sort((a, b) => b.score - a.score);
 }

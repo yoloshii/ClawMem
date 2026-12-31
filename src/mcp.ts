@@ -8,7 +8,11 @@
  */
 
 import { refreshVectorHealth, cachedVectorHealth, vectorHealthNote } from "./vector-health-verdict.ts";
-import { carryRefusedMark, isRefusedQuery, markRefusedQuery } from "./vector-fault-provenance.ts";
+import { carryRefusedMark, isRefusedQuery } from "./vector-fault-provenance.ts";
+import { vectorLegEntries, refusedLegEntry, type DegradedLeg } from "./degraded-legs.ts";
+export { vectorLegEntries } from "./degraded-legs.ts";
+import { runQueryPlan } from "./query-plan.ts";
+import { resolveDiscoverySubject, searchSimilarTo } from "./find-similar.ts";
 import { refuseLeadingMark, stripLeadingMarks } from "./text-policy.ts";
 import { parseCollectionList } from "./selector.ts";
 import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -47,8 +51,8 @@ import { selectScoringRegime, rankRawPrimary, VECTOR_SCORE_BASIS, FTS_SCORE_BASI
 import { applyMMRDiversity } from "./mmr.ts";
 import { indexCollection, type IndexStats } from "./indexer.ts";
 import { listCollections } from "./collections.ts";
-import { decomposeQuery, extractTemporalConstraint, type IntentType } from "./intent.ts";
-import { runCausalRetrieval, hasCausalSignal, hasTimelineSignal, type CausalAssociation } from "./causal-retrieval.ts";
+import { extractTemporalConstraint, type IntentType } from "./intent.ts";
+import { runCausalRetrieval, hasCausalSignal, hasTimelineSignal } from "./causal-retrieval.ts";
 import { getDefaultLlamaCpp } from "./llm.ts";
 import { startConsolidationWorker, stopConsolidationWorker } from "./consolidation.ts";
 import {
@@ -151,8 +155,6 @@ function resolveExcludedCollections(includeInternal: boolean | undefined, collec
   return INTERNAL_COLLECTIONS;
 }
 
-type DegradedLeg = { leg: string; reason: VecDegradedReason; vectorFaults?: number };
-
 // One truthful line per reason present. Only excluded-dominant carries the
 // includeInternal advice — cap-truncation must stay truthful when the shortfall is
 // dedup-driven. Those two are no longer produced; their text is unchanged. `vector-fault`
@@ -179,26 +181,6 @@ function degradedGuidanceText(legs: DegradedLeg[], store?: Store): string {
   if (met) lines.push("Note: vector search was degraded by a malformed vector (a stored vector that could not be scored was skipped, or the embedding endpoint returned a malformed query vector) — run `clawmem doctor`.");
   return lines.join("\n");
 }
-
-/** What a detailed vector search says about itself, as far as a reply reports it. */
-type VecLegDetail = { degraded: boolean; degradedReason?: DegradedLeg["reason"]; vectorFaults: number; healthFaults?: number };
-
-/**
- * The degraded entries of ONE vector leg (v0.43.7, 82.2 D4): the older reason stays as it
- * is, and stored vectors the scan skipped as unusable are an entry of their own, with the count.
- * A vault whose recorded health verdict counts bad stored vectors (`healthFaults`, internal) gets the
- * `vector-fault` entry too, WITHOUT a count when the scan itself met none — `vectorFaults` counts only rows it met.
- */
-export function vectorLegEntries(leg: string, det: VecLegDetail): DegradedLeg[] {
-  const entries: DegradedLeg[] = [];
-  if (det.degraded && det.degradedReason && det.degradedReason !== "vector-fault") entries.push({ leg, reason: det.degradedReason });
-  if (det.vectorFaults > 0) entries.push({ leg, reason: "vector-fault", vectorFaults: det.vectorFaults });
-  else if ((det.healthFaults ?? 0) > 0) entries.push({ leg, reason: "vector-fault" });
-  return entries;
-}
-
-/** The entry of a leg whose QUERY vector the embedding endpoint answered with a malformed vector. */
-const refusedLegEntry = (leg: string): DegradedLeg => markRefusedQuery<DegradedLeg>({ leg, reason: "vector-fault" });
 
 /**
  * The degraded fields of a SINGLE-leg reply (it has one reason field, no list): the first reason that is not
@@ -406,6 +388,7 @@ This is the recommended entry point for ALL memory queries.`,
           stages: { traversal: true, mpfp: true, entityExpansion: false, rerank: true, causalOneHop: true },
           baseEligibility: { excludeCollections: excl },
           whyObservationLane: true,
+          onRerankFallback,
         });
         // Causal mode reports the flat single-vector degraded shape per the documented
         // contract (T8-M5), not the multi-leg degradedLegs aggregate.
@@ -435,37 +418,23 @@ This is the recommended entry point for ALL memory queries.`,
       // --- Complex mode → query decomposition (multi-leg: per-clause degraded aggregation, T6-M1) ---
       if (effectiveMode === "complex") {
         const llm = getDefaultLlamaCpp();
-        const clauses = await decomposeQuery(query, llm, store.db);
-        const allResults: SearchResult[] = [];
-        let clauseIdx = 0;
-        for (const clause of clauses.sort((a, b) => a.priority - b.priority)) {
-          const clauseExcl = resolveExcludedCollections(includeInternal, clause.collections);
-          let results: SearchResult[] = [];
-          if (clause.type === 'bm25') results = store.searchFTS(clause.query, 20, undefined, clause.collections, undefined, clauseExcl);
-          else if (clause.type === 'vector') {
-            try {
-              const det = await store.searchVecDetailed(clause.query, DEFAULT_EMBED_MODEL, 20, { collections: clause.collections, excludeCollections: clauseExcl });
-              results = det.results;
-              degradedLegs.push(...vectorLegEntries(`complex:clause${clauseIdx}:vector`, det));
-            } catch (e) {
-              // A refused query vector is handled before the fatal rethrow: this clause is dropped alone and listed.
-              if (isRefusedEmbedResponse(e)) degradedLegs.push(refusedLegEntry(`complex:clause${clauseIdx}:vector`));
-              else rethrowIfFatalVectorError(e);
-            }
-          }
-          else if (clause.type === 'graph') { results = store.searchFTS(clause.query, 15, undefined, clause.collections, undefined, clauseExcl); }
-          allResults.push(...results);
-          clauseIdx++;
-        }
-        const seen = new Set<string>();
-        const deduped = allResults.filter(r => { if (seen.has(r.filepath)) return false; seen.add(r.filepath); return true; });
-        const enriched = enrichResults(store, deduped, query);
+        const { clauses, results: planned, associations, degraded } = await runQueryPlan(store, llm, query, {
+          excludedFor: (collections) => resolveExcludedCollections(includeInternal, collections),
+          legPrefix: "complex:",
+          onVectorError: rethrowIfFatalVectorError,
+        });
+        degradedLegs.push(...degraded);
+        const enriched = enrichResults(store, planned, query);
         const scored = applyCompositeScoring(enriched, query).slice(0, lim);
-        const items = scored.map(r => ({
-          docid: `#${r.docid}`, path: r.displayPath, title: r.title,
-          score: Math.round(r.compositeScore * 100) / 100,
-          snippet: (r.body || "").substring(0, 150), content_type: r.contentType,
-        }));
+        const items = scored.map(r => {
+          const causal = associations.get(r.filepath);
+          return {
+            docid: `#${r.docid}`, path: r.displayPath, title: r.title,
+            score: Math.round(r.compositeScore * 100) / 100,
+            snippet: (r.body || "").substring(0, 150), content_type: r.contentType,
+            ...(causal ? { causal } : {}),
+          };
+        });
         const degradedNote = degradedLegs.length > 0 ? `\n${degradedGuidanceText(degradedLegs, store)}` : "";
         return {
           content: [{ type: "text", text: `[routed: complex, ${clauses.length} clauses] ${formatSearchSummary(items.map(i => ({ ...i, file: i.path, compositeScore: i.score, context: null })), query)}${degradedNote}` }],
@@ -479,12 +448,17 @@ This is the recommended entry point for ALL memory queries.`,
       // semantic/discovery: the raw regime applies ONLY to results the vector leg actually
       // served — the FTS fallback's scores are not cosine, so it keeps composite scoring.
       let vectorLegServed = false;
+      let reference: string | undefined;       // discovery: the document the question names, when it names exactly one
       if (effectiveMode === "keyword") {
         results = store.searchFTS(query, lim, undefined, undefined, undefined, excl);
       } else if (effectiveMode === "semantic" || effectiveMode === "discovery") {
         try {
-          const det = await store.searchVecDetailed(query, DEFAULT_EMBED_MODEL, lim, { excludeCollections: excl });
+          const subject = effectiveMode === "discovery" ? resolveDiscoverySubject(store, query, excl) : null;
+          const det = subject
+            ? await searchSimilarTo(store, subject, lim, excl)
+            : await store.searchVecDetailed(query, DEFAULT_EMBED_MODEL, lim, { excludeCollections: excl });
           results = det.results;
+          reference = subject?.displayPath;
           vectorLegServed = true;
           singleLegDegraded = vectorLegEntries(`${effectiveMode}:vector`, det);
         } catch (e) {
@@ -522,7 +496,8 @@ This is the recommended entry point for ALL memory queries.`,
       // their scores are not cosine, so the raw contract cannot hold there.
       const rawRegime = vectorLegServed
         && (effectiveMode === "semantic" || effectiveMode === "discovery")
-        && selectScoringRegime(query) === "raw";
+        // The neighbours of a named document rank by similarity alone, as in find_similar: a word like "latest" in its title asks for nothing.
+        && (reference !== undefined || selectScoringRegime(query) === "raw");
       const retrieveScoreBasis = rawRegime ? VECTOR_SCORE_BASIS : COMPOSITE_SCORE_BASIS;
       const scored = rawRegime
         ? rankRawPrimary(enriched, query).slice(0, lim)
@@ -536,8 +511,8 @@ This is the recommended entry point for ALL memory queries.`,
           snippet: (r.body || "").substring(0, 150), content_type: r.contentType,
         }));
         return {
-          content: [{ type: "text", text: `[routed: ${effectiveMode}] ${formatSearchSummary(items.map(i => ({ ...i, file: i.path, compositeScore: i.score, context: null })), query)}${modeDegradedNote}` }],
-          structuredContent: { mode: effectiveMode, results: items, scoreBasis: retrieveScoreBasis, ...modeDegraded },
+          content: [{ type: "text", text: `[routed: ${effectiveMode}${reference ? `, similar to ${reference}` : ""}] ${formatSearchSummary(items.map(i => ({ ...i, file: i.path, compositeScore: i.score, context: null })), query)}${modeDegradedNote}` }],
+          structuredContent: { mode: effectiveMode, ...(reference ? { reference } : {}), results: items, scoreBasis: retrieveScoreBasis, ...modeDegraded },
         };
       }
       const items: SearchResultItem[] = scored.map(r => {
@@ -550,8 +525,8 @@ This is the recommended entry point for ALL memory queries.`,
         };
       });
       return {
-        content: [{ type: "text", text: `[routed: ${effectiveMode}] ${formatSearchSummary(items, query)}${modeDegradedNote}` }],
-        structuredContent: { mode: effectiveMode, results: items, scoreBasis: retrieveScoreBasis, ...modeDegraded },
+        content: [{ type: "text", text: `[routed: ${effectiveMode}${reference ? `, similar to ${reference}` : ""}] ${formatSearchSummary(items, query)}${modeDegradedNote}` }],
+        structuredContent: { mode: effectiveMode, ...(reference ? { reference } : {}), results: items, scoreBasis: retrieveScoreBasis, ...modeDegraded },
       };
     }
   );
@@ -1541,21 +1516,16 @@ This is the recommended entry point for ALL memory queries.`,
       const refIsInternal = INTERNAL_COLLECTIONS.includes(result.collectionName);
       const excl = resolveExcludedCollections(includeInternal || refIsInternal);
 
-      // Use the document's content as the search query
-      const queryText = `${title}\n${body.slice(0, 1000)}`;
       // v0.43.7 (82.2 D4): as `vsearch` — a refused query vector is an explicit error, never another ranking.
       let det: Awaited<ReturnType<Store["searchVecDetailed"]>>;
       try {
-        det = await store.searchVecDetailed(queryText, DEFAULT_EMBED_MODEL, (limit || 5) + 1, { excludeCollections: excl });
+        det = await searchSimilarTo(store, { filepath: result.filepath, title, body }, limit || 5, excl);
       } catch (e) {
         if (isRefusedEmbedResponse(e)) return { content: [{ type: "text", text: VECTOR_SEARCH_UNAVAILABLE }], isError: true };
         throw e;
       }
 
-      // Filter out the reference document itself
-      const similar = det.results
-        .filter(r => r.filepath !== result.filepath)
-        .slice(0, limit || 5);
+      const similar = det.results;
       const fsEntries = vectorLegEntries("find_similar", det);
       const fsDegraded = flatDegraded(fsEntries);
       const fsDegradedNote = fsEntries.length > 0 ? `\n${degradedGuidanceText(fsEntries, store)}` : "";
@@ -2181,6 +2151,7 @@ This is the recommended entry point for ALL memory queries.`,
         stages: { traversal: graphOn, mpfp: graphOn, entityExpansion: graphOn, rerank: true, causalOneHop: graphOn },
         baseEligibility: {},
         whyObservationLane: false,
+        onRerankFallback,
       });
       const expanded = pipelineResults;
 
@@ -2246,79 +2217,11 @@ This is the recommended entry point for ALL memory queries.`,
       const store = getStore(vault);
       const llm = getDefaultLlamaCpp();
 
-      // Decompose query into typed clauses
-      const clauses = await decomposeQuery(query, llm, store.db);
-
-      // Sort by priority and execute each clause
-      const sortedClauses = [...clauses].sort((a, b) => a.priority - b.priority);
-      const allResults: SearchResult[] = [];
-      const clauseDetails: { type: string; query: string; priority: number; resultCount: number }[] = [];
-      const degradedLegs: DegradedLeg[] = [];
-
-      let clauseIdx = 0;
-      const planAssociations = new Map<string, CausalAssociation[]>();
-      for (const clause of sortedClauses) {
-        const clauseExcl = resolveExcludedCollections(includeInternal, clause.collections);
-        let results: SearchResult[] = [];
-        if (clause.type === 'bm25') {
-          results = store.searchFTS(clause.query, 20, undefined, clause.collections, undefined, clauseExcl);
-        } else if (clause.type === 'vector') {
-          // v0.43.7 (82.2 D4): a clause whose query vector was refused is dropped alone and listed.
-          try {
-            const det = await store.searchVecDetailed(clause.query, DEFAULT_EMBED_MODEL, 20, { collections: clause.collections, excludeCollections: clauseExcl });
-            results = det.results;
-            degradedLegs.push(...vectorLegEntries(`clause${clauseIdx}:vector`, det));
-          } catch (e) {
-            if (!isRefusedEmbedResponse(e)) throw e;
-            degradedLegs.push(refusedLegEntry(`clause${clauseIdx}:vector`));
-          }
-        } else if (clause.type === 'graph') {
-          // Graph clause → shared causal pipeline (v0.32.0), keeping this site's bounded
-          // variant: traversal + one-hop only, smaller budgets, no MPFP/entity/rerank
-          // (the plan-level RRF below does the final ranking). clause.collections now
-          // constrain traversal too, not just anchors.
-          const { results: graphResults, degraded: graphDegraded, associations: graphAssociations } = await runCausalRetrieval(store, llm, clause.query, {
-            stages: { traversal: true, mpfp: false, entityExpansion: false, rerank: false, causalOneHop: true },
-            budgets: { anchorLimit: 15, seedCount: 5, traversalBeam: 3, traversalBudget: 15 },
-            baseEligibility: { allowCollections: clause.collections, excludeCollections: clauseExcl },
-            whyObservationLane: true,
-          });
-          for (const d of graphDegraded) degradedLegs.push(carryRefusedMark(d, { leg: `clause${clauseIdx}:graph:${d.leg.replace(/^causal:/, "")}`, reason: d.reason, ...(d.vectorFaults ? { vectorFaults: d.vectorFaults } : {}) }));
-          // One-hop associations survive clause merging and reach the final items (T6-F10).
-          for (const [fp, assoc] of graphAssociations) {
-            const existing = planAssociations.get(fp) ?? [];
-            for (const a of assoc) {
-              if (!existing.some(e => e.anchorDocid === a.anchorDocid && e.direction === a.direction)) existing.push(a);
-            }
-            planAssociations.set(fp, existing);
-          }
-          results = graphResults;
-        }
-        clauseDetails.push({ type: clause.type, query: clause.query, priority: clause.priority, resultCount: results.length });
-        allResults.push(...results);
-        clauseIdx++;
-      }
-
-      // Deduplicate by filepath, keeping highest score
-      const deduped = new Map<string, SearchResult>();
-      for (const r of allResults) {
-        const existing = deduped.get(r.filepath);
-        if (!existing || r.score > existing.score) deduped.set(r.filepath, r);
-      }
-
-      // RRF merge across clauses for final ranking
-      const clauseLists = sortedClauses.map((clause, idx) => {
-        const start = sortedClauses.slice(0, idx).reduce((sum, c, i) => sum + clauseDetails[i]!.resultCount, 0);
-        const end = start + clauseDetails[idx]!.resultCount;
-        return allResults.slice(start, end).map(toRanked);
+      const { clauses: clauseDetails, results: finalResults, associations: planAssociations, degraded: degradedLegs } = await runQueryPlan(store, llm, query, {
+        excludedFor: (collections) => resolveExcludedCollections(includeInternal, collections),
+        legPrefix: "",
+        onVectorError: (e) => { throw e; },
       });
-      const finalRanked = reciprocalRankFusion(clauseLists, sortedClauses.map(c => 6 - c.priority));
-
-      // Map back to SearchResults
-      const resultMap = new Map([...deduped.values()].map(r => [r.filepath, r]));
-      const finalResults = finalRanked
-        .map(fr => { const r = resultMap.get(fr.file); return r ? { ...r, score: fr.score } : null; })
-        .filter((r): r is SearchResult => r !== null);
 
       const enriched = enrichResults(store, finalResults, query);
       const coFn: CoActivationFn = (path) => store.getCoActivated(path);
@@ -2340,7 +2243,7 @@ This is the recommended entry point for ALL memory queries.`,
           };
         });
         return {
-          content: [{ type: "text", text: `Query Plan (${sortedClauses.length} clauses):\n${planSummary}\n\n${formatSearchSummary(items.map(i => ({ ...i, file: i.path, compositeScore: i.score, context: null })), query)}${planDegradedNote}` }],
+          content: [{ type: "text", text: `Query Plan (${clauseDetails.length} clauses):\n${planSummary}\n\n${formatSearchSummary(items.map(i => ({ ...i, file: i.path, compositeScore: i.score, context: null })), query)}${planDegradedNote}` }],
           structuredContent: { plan: clauseDetails, results: items, ...planDegraded },
         };
       }
@@ -2354,7 +2257,7 @@ This is the recommended entry point for ALL memory queries.`,
         };
       });
       return {
-        content: [{ type: "text", text: `Query Plan (${sortedClauses.length} clauses):\n${planSummary}\n\n${formatSearchSummary(items, query)}${planDegradedNote}` }],
+        content: [{ type: "text", text: `Query Plan (${clauseDetails.length} clauses):\n${planSummary}\n\n${formatSearchSummary(items, query)}${planDegradedNote}` }],
         structuredContent: { plan: clauseDetails, results: items, ...planDegraded },
       };
     }

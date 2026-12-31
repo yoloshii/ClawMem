@@ -4,6 +4,35 @@ For upgrade instructions (migration steps, opt-in features, verification command
 
 ---
 
+## v0.48.0 — one score scale for "why", entity and multi-topic searches
+
+Several searches combine lists whose scores do not compare: keyword scores, vector similarity, graph scores. Some of them
+mixed the raw numbers, so the order depended on the scale of a score and not on what it says.
+
+- **"Why" and entity searches** (`intent_search`, `memory_retrieve` causal, REST `/retrieve` causal). A document found
+  through the graph outranked direct hits because its score was on a larger scale. Some graph finds were put at the end of the
+  list and cut before the reranker saw them. And the reranker counted for less at the top: with equal rerank scores, rank 11
+  passed rank 1. Now direct hits and graph finds share one scale, the best 30 of both are reranked, and the reranker's score is
+  blended in as in `query`.
+- **`query_plan`** gave its fused score to composite scoring as it was, a few hundredths, so age and note type decided the
+  order. It is scaled to 0–1 now, as `memory_retrieve` hybrid has been since v0.46.0.
+- **`memory_retrieve` with a multi-topic question** compared keyword scores with vector similarities, and searched "why" parts
+  by keyword only. It runs the same steps as `query_plan` now.
+- **A multi-topic question could search for the words "sub-query text".** The model that splits such a question, the stock
+  1.7B one in particular, often sends the example from its prompt back, and ClawMem took that as the question. In 10 of 35 of
+  our own multi-topic questions it did. The whole question is searched now when the reply holds nothing else.
+- **"What else relates to X"** in `memory_retrieve` lists the neighbors of document X when X is exactly one document (its
+  path, docid or title), as `find_similar` does. Any other wording is searched as before.
+
+We compared both versions on 142 questions, most of them real prompts, on a copy of one 56,000-document vault. A model graded
+the first ten results without knowing which version found them. It did not get to see private notes, 14 % of the results; these
+count for neither version, so read the numbers as a direction. On the graded results NDCG@10 went from 0.45 to 0.52 for "why"
+questions to `intent_search` and from 0.51 to 0.63 for `query_plan`. "Why" questions to `memory_retrieve` stayed about the same
+(0.61 and 0.62). No kind of question scored lower on average. The stock model split none of the `query_plan` questions, so both
+versions searched each one whole; how well a question that is split does was not measured.
+
+---
+
 ## v0.47.3 — "why" searches no longer hang on a large vault
 
 A "why" question to `memory_retrieve` also searches the observations ClawMem took from your sessions. SQLite ran that keyword

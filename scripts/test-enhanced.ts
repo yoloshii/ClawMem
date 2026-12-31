@@ -9,8 +9,9 @@
 import { createStore, DEFAULT_EMBED_MODEL, enableProductionMode, type SearchResult } from "../src/store.ts";
 enableProductionMode();
 import { classifyIntent, getIntentWeights, type IntentType } from "../src/intent.ts";
-import { adaptiveTraversal, mergeTraversalResults } from "../src/graph-traversal.ts";
-import { reciprocalRankFusion, toRanked } from "../src/search-utils.ts";
+import { adaptiveTraversal } from "../src/graph-traversal.ts";
+import { mergeGraphEvidence } from "../src/causal-retrieval.ts";
+import { reciprocalRankFusion, scaleFusedToUnit, toRanked } from "../src/search-utils.ts";
 import { getDefaultLlamaCpp } from "../src/llm.ts";
 
 const store = createStore();
@@ -119,11 +120,13 @@ for (const query of searchQueries) {
         }
       );
 
-      const merged = mergeTraversalResults(
-        database,
-        fused.map(r => ({ hash: r.hash, score: r.score })),
-        traversed
-      );
+      const best = Math.max(0, ...traversed.map(n => n.score));
+      const found = new Map<string, number>();
+      for (const n of traversed) {
+        const doc = n.hops > 0 ? database.prepare(`SELECT hash FROM documents WHERE id = ?`).get(n.docId) as { hash: string } | null : null;
+        if (doc && best > 0) found.set(doc.hash, n.score / best);
+      }
+      const merged = mergeGraphEvidence(scaleFusedToUnit(fused), { traversal: found, mpfp: new Map(), entity: new Map() });
 
       expanded = merged.map(m => {
         const original = fused.find(f => f.hash === m.hash);

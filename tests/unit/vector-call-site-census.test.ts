@@ -91,7 +91,7 @@ describe("vector call-site census (D4)", () => {
 
   it("the census finds the calls it is meant to find (it cannot pass by finding nothing)", () => {
     const found = census(SEARCH_CALLEES, () => false, () => false);
-    expect(found["src/mcp.ts"]?.["searchVecDetailed"]?.length ?? 0).toBeGreaterThanOrEqual(8);
+    expect(found["src/mcp.ts"]?.["searchVecDetailed"]?.length ?? 0).toBeGreaterThanOrEqual(5);
     expect(found["src/server.ts"]?.["restVectorLeg"]?.length ?? 0).toBeGreaterThanOrEqual(4);
     expect(calls(code("  // searchVec(x)\n  /* searchVec(y) */\n  await s.searchVec(q);\n"), "searchVec", false)).toEqual([3]);
     expect(calls(code("export async function searchVec(db) {\n"), "searchVec", false)).toEqual([]);
