@@ -4,6 +4,29 @@ For upgrade instructions (migration steps, opt-in features, verification command
 
 ---
 
+## v0.50.0 — cleaner query expansion
+
+`query` asks a small model for other ways to put your question and searches those too. The prompt hook does the same in the `deep` profile. This
+release fixes what that model's answers did to the results, and how they were cached.
+
+- **Keyword lines that say nothing are dropped.** On 60 of our own questions, with nothing but the question shown to the model, one keyword line in five was a scrap like "what is the". Keyword
+  search matches words by their beginning, so each scrap came back with 20 unrelated notes, which then took places in the
+  candidate list. Short names stay: "Go", "IT", "C++", "42".
+- **A cached expansion belongs to the model that wrote it.** After you put another model behind the same `CLAWMEM_LLM_URL`, repeated questions kept
+  the old model's answers. An answer from the in-process model, made while your server was away for a minute, stayed for
+  good as well. Now each has a cache of its own. `query` checks what a llama.cpp server is serving. The prompt hook has no time for that
+  check, so tell it with the new `CLAWMEM_LLM_PROVIDER_ID` when you change models.
+- **A server that hangs no longer holds a search forever.** Expansion gives up after 60 seconds.
+
+We measured the first change on 49 of those questions, all full sentences, in a test build that kept the `intent` from the expansion model and used it
+everywhere else. A language model, which also saw the intent, graded the notes in each top 10; notes we did not want to
+send to it, about one in seven, were left out of the score. The average (NDCG@10) rose from 0.500 to 0.522: 22 questions got better, 2 got worse. Queries of one or two words
+gave the same results as before. This release does show the intent to the expansion model, so your gain can differ when you pass one.
+
+The first repeat of each question is slower once, because old cached expansions are not reused.
+
+---
+
 ## v0.49.0 — fast vector search on a large vault
 
 Every vector search read every stored vector. On a vault with 335,000 of them (2,560 values each) one search took 2 to 5 seconds. The prompt

@@ -89,6 +89,25 @@ The LLM generates lex (keyword), vec (semantic), and hyde (hypothetical answer) 
 
 Routing by type matters because a keyword expansion ("auth token refresh") is useless to a dense vector model, and a hypothetical-answer passage (hyde) is mostly stopword noise to BM25. Searching every variant on both backends — the earlier behavior — fed each leg the input it handles worst, diluting RRF with low-quality lists.
 
+A `lex` line made of function words only ("what is the") is dropped (v0.50.0). BM25 matches each word as a prefix, so such a line returned a full list of unrelated documents. Lines that could be a name stay: "Go", "IT", "C++", "42", "The Who". `vec` and `hyde` lines are never dropped for this.
+
+A caller's `intent` goes into the expansion prompt, and each intent has cached expansions of its own. Short queries need it most: without one, the stock model expanded "pin" to "pinterest boards" in a vault of work notes. The model does copy parts of the intent into its lines, so make the intent specific to the question.
+
+### What a cached expansion belongs to
+
+Expansions are cached in the vault's `llm_cache` table, separately for each backend that writes them (v0.50.0): the LLM server, and the in-process model that stands in when the server is away.
+
+| Backend | Its cached expansions are kept apart by |
+|---|---|
+| LLM server | the `CLAWMEM_LLM_*` settings that decide which model answers and how: address, model name, API key (as a hash), `_REASONING_EFFORT`, `_NO_THINK`, `_PROVIDER_ID`; for `query` also the model path, chat template and build that llama.cpp's `/props` reports |
+| in-process model | the model file's name, `CLAWMEM_LLM_PROVIDER_ID` |
+
+`/props` is read at most once per 10 minutes for lookups, and once more after each generation: if the server changed model in between, the result is used and not stored. The prompt hook (deep profile) has a deadline and does not ask, so it goes by the settings alone. Two changes go unseen: new weights in the same file under the same build, and any change of model on a server without `/props` whose settings stay the same. For those, give `CLAWMEM_LLM_PROVIDER_ID` a new value.
+
+Each expansion `query` gets from the server is also stored by the settings alone. That is the copy the hook reads, and the one `query` uses while the server is away, fails, or does not say what it serves.
+
+A server that takes a request and does not answer is given up after 60 seconds, or after 10 when a cached expansion of the same query and intent can be used instead: the server's last one, else the in-process model's.
+
 ## Chunk selection
 
 For reranking, each document's content is windowed into overlapping chunks. Chunks are scored by overlap with query terms (1.0x weight) and intent terms (0.5x weight). The best chunk per document is sent to the cross-encoder.

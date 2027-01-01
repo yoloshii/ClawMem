@@ -48,6 +48,8 @@ const GATES = {
   coverage: (S: number) => Math.max(1, Math.ceil(0.8 * S)),
   controlsMin: 5,
 };
+/** The cache namespace of the configured LLM server: the frozen rows are keyed by it, so another model behind the URL is caught. */
+const serverNamespace = () => getDefaultLlamaCpp().expansionLanes()[0]!.namespace();
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 
 type Stratum = "N" | "X" | "control";
@@ -193,7 +195,7 @@ if (cmd === "freeze") {
     if (stratum === "control" && fired) { console.error(`STRATUM FAIL ${id}: control fires — "${query}"`); aborts++; return; }
 
     // H3 expansion capture: force a genuinely uncached live sample at the EXACT production key.
-    const key = expandQueryCacheKey(query);
+    const key = expandQueryCacheKey(query, await serverNamespace());
     const capture = async (): Promise<{ digest: string; ms: number } | null> => {
       store.db.prepare(`DELETE FROM llm_cache WHERE hash = ?`).run(key);
       const t0 = monoNow();
@@ -313,9 +315,9 @@ async function buildArm(name: ArmName): Promise<ArmCtx> {
   const spied: Spied[] = [];
   const st = built.store as Store;
   const orig = st.expandQuery;
-  (st as { expandQuery: Store["expandQuery"] }).expandQuery = async (q: string, model?: string, intent?: string) => {
-    const out = await orig(q, model, intent);
-    spied.push({ key: expandQueryCacheKey(q, model, intent), digest: sha256(JSON.stringify(out)) });
+  (st as { expandQuery: Store["expandQuery"] }).expandQuery = async (q, opts) => {
+    const out = await orig(q, opts);
+    spied.push({ key: expandQueryCacheKey(q, await serverNamespace(), opts?.intent), digest: sha256(JSON.stringify(out)) });
     return out;
   };
   const [ct, st2] = InMemoryTransport.createLinkedPair();

@@ -79,8 +79,8 @@ if (EXPAND_HTTP_MODE) {
     return new Response(JSON.stringify({ choices: [{ message: { content: "lex: gardening almanac planting\n" } }] }), { status: 200 });
   }) as unknown as typeof fetch;
 } else {
-  store.expandQuery = async (_q, _model, intent) => {
-    expandIntentSeen = intent === undefined ? null : intent;
+  store.expandQuery = async (_q, opts) => {
+    expandIntentSeen = opts?.intent ?? null;
     expandCalls++;
     if (EXPAND_DELAY_MS > 0) await new Promise(r => setTimeout(r, EXPAND_DELAY_MS));
     return [{ type: "lex", query: "gardening almanac planting" }] as Awaited<ReturnType<Store["expandQuery"]>>;

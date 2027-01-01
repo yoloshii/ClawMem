@@ -38,6 +38,7 @@ import {
   sanitizeExpandedQueries,
   expansionFallback,
   isFallbackExpansion,
+  type Queryable,
   type RerankDocument,
 } from "./llm.ts";
 import { normalizeIsoTimestamp } from "./normalize.ts";
@@ -1726,7 +1727,7 @@ export type Store = {
   searchVecDetailedLegs: (legs: VecLeg[], model: string) => Promise<(i: number) => Promise<VecSearchDetailedResult>>;
 
   // Query expansion & reranking
-  expandQuery: (query: string, model?: string, intent?: string, opts?: { deadline?: MonoDeadline }) => Promise<ExpandedQuery[]>;
+  expandQuery: (query: string, opts?: { intent?: string; deadline?: MonoDeadline }) => Promise<ExpandedQuery[]>;
   rerank: (query: string, documents: { file: string; text: string }[], model?: string, intent?: string, options?: RerankProbeOptions) => Promise<{ file: string; score: number }[]>;
 
   // Document retrieval
@@ -1942,7 +1943,7 @@ export function createStore(dbPath?: string, opts?: { readonly?: boolean; busyTi
     searchVecDetailedLegs: (legs: VecLeg[], model: string) => searchVecDetailedLegs(db, legs, model),
 
     // Query expansion & reranking
-    expandQuery: (query: string, model?: string, intent?: string, opts?: { deadline?: MonoDeadline }) => expandQuery(query, model, db, intent, opts),
+    expandQuery: (query: string, opts?: { intent?: string; deadline?: MonoDeadline }) => expandQuery(query, db, opts),
     rerank: (query: string, documents: { file: string; text: string }[], model?: string, intent?: string, options?: RerankProbeOptions) => rerank(query, documents, model, db, intent, options),
 
     // Document retrieval
@@ -5948,89 +5949,92 @@ export type ExpandedQuery = {
 // prompt garbage simply never hit again and age out of llm_cache via LRU (no manual
 // purge). The provider fingerprint will distinguish qmd from a future zegen lex
 // provider (P4) so a provider swap also invalidates the cache by construction.
-const EXPAND_CACHE_VERSION = "v3-qmd-terse-typed";
+const EXPAND_CACHE_VERSION = "v4-lanes";
 const EXPAND_PROVIDER_FINGERPRINT = "qmd-terse";
 
 /**
- * The EXACT llm_cache key expandQuery(query, model, intent) reads and writes.
- * Exported for eval harnesses (S49.3 freeze protocol): delete/verify expansion
- * cache rows without replicating the private key construction — the version and
- * provider fingerprint stay in one place.
+ * The EXACT llm_cache key expandQuery reads and writes for one backend; `namespace` is its `ExpansionLane.namespace()`.
+ * Exported for tests and eval harnesses: delete, seed or verify expansion rows without replicating the key construction.
  */
-export function expandQueryCacheKey(query: string, model: string = DEFAULT_QUERY_MODEL, intent?: string): string {
+export function expandQueryCacheKey(query: string, namespace: string, intent?: string): string {
   return getCacheKey(`expandQuery:${EXPAND_CACHE_VERSION}`, {
     query,
-    model,
+    namespace,
     provider: EXPAND_PROVIDER_FINGERPRINT,
     ...(intent && { intent }),
   });
 }
 
-export async function expandQuery(query: string, model: string = DEFAULT_QUERY_MODEL, db: Database, intent?: string, opts?: { deadline?: MonoDeadline }): Promise<ExpandedQuery[]> {
-  // Typed-JSON cache. Versioned key (include intent + provider fingerprint).
-  const cacheKey = expandQueryCacheKey(query, model, intent);
+/**
+ * A cached expansion, or null. Accepts ONLY a fully valid, already clean typed payload: a shape error on ANY element, an
+ * empty array, or anything sanitization would drop or rewrite makes the row stale (never partial or dirty cached data).
+ */
+function cachedExpansion(db: Database, cacheKey: string): ExpandedQuery[] | null {
   const cached = getCachedResult(db, cacheKey);
-  if (cached) {
-    try {
-      const parsed = JSON.parse(cached) as unknown;
-      // Accept ONLY a fully-valid, already-clean typed payload. A shape error on ANY
-      // element, an empty array, or anything sanitization would drop/rewrite → treat
-      // the entry as stale and re-expand (never return partial or dirty cached data).
-      if (Array.isArray(parsed) && parsed.length > 0
-        && parsed.every(r => r !== null && typeof r === "object"
-          && typeof (r as Record<string, unknown>).query === "string"
-          && ((r as Record<string, unknown>).type === "lex"
-            || (r as Record<string, unknown>).type === "vec"
-            || (r as Record<string, unknown>).type === "hyde"))) {
-        const rows = parsed as Array<{ type: ExpandedQuery["type"]; query: string }>;
-        const sanitized = sanitizeExpandedQueries(rows.map(r => ({ type: r.type, text: r.query })));
-        const clean = sanitized.length === rows.length
-          && sanitized.every((s, i) => s.type === rows[i]!.type && s.text === rows[i]!.query);
-        if (clean) return rows;
-      }
-    } catch {
-      // Malformed JSON — fall through and re-expand.
-    }
-  }
+  if (!cached) return null;
+  let parsed: unknown;
+  try { parsed = JSON.parse(cached); } catch { return null; }
+  if (!Array.isArray(parsed) || parsed.length === 0) return null;
+  if (!parsed.every(r => r !== null && typeof r === "object" && typeof r.query === "string" && (r.type === "lex" || r.type === "vec" || r.type === "hyde"))) return null;
+  const rows = parsed as ExpandedQuery[];
+  const clean = sanitizeExpandedQueries(rows.map(r => ({ type: r.type, text: r.query })));
+  return clean.length === rows.length && clean.every((c, i) => c.type === rows[i]!.type && c.text === rows[i]!.query) ? rows : null;
+}
 
-  // BUILD-3a (codex turn-24 finding 3): a deadline that has already passed
-  // gets NO LLM call and NO cache write — the typed fallback only.
-  if (opts?.deadline !== undefined && isExpired(opts.deadline)) {
-    return expansionFallback(query)
-      .filter(r => r.text !== query)
-      .map(r => ({ type: r.type, query: r.text }));
-  }
-
-  const llm = getDefaultLlamaCpp();
-  // Note: LlamaCpp uses a hardcoded model; the model parameter is ignored here.
-  // Pass intent to steer expansion when provided. `deadline` gives the
-  // remote fetch a REAL abort and structurally disables local inference.
-  const results = await llm.expandQuery(query, { intent, deadline: opts?.deadline });
-
-  // Defense-in-depth: re-run the shared guard (also covers the local GBNF path and
-  // any future provider), then drop entries that just echo the original query.
-  // llm.expandQuery substitutes its OWN typed fallback on any generation failure
-  // (remote-empty, cooldown under NO_LOCAL_MODELS, local parse-empty/error). Detect
-  // that leaked fallback AND the all-junk case, and return an expansions-only set
-  // that is NOT cached — a transient failure must not poison the cache or break the
-  // "expansions only, original excluded" contract.
+/** What a generation gave, without the original query, or null when nothing usable is left or it is the typed fallback. */
+function usableExpansion(results: Queryable[], query: string): ExpandedQuery[] | null {
   const cleaned = sanitizeExpandedQueries(results).filter(r => r.text !== query);
-  if (cleaned.length === 0 || isFallbackExpansion(results, query)) {
-    return expansionFallback(query)
-      .filter(r => r.text !== query)   // expansions-only per the ExpandedQuery contract
-      .map(r => ({ type: r.type, query: r.text }));
+  if (cleaned.length === 0 || isFallbackExpansion(results, query)) return null;
+  return cleaned.map(r => ({ type: r.type, query: r.text }));
+}
+
+/**
+ * Expand a query into typed variants (the original is not among them). Backend by backend (`ExpansionLane`): its cached
+ * expansion, else a generation, which is cached under that same backend. The typed fallback is returned when none gives
+ * anything usable and is never cached: a passing failure must not poison the cache.
+ *
+ * `intent` goes into the prompt and the key, so an expansion made for one meaning of a query is never served for another.
+ * `deadline` gives the request a REAL abort, rules out in-process inference and keeps the identity check off the network.
+ */
+export async function expandQuery(query: string, db: Database, opts?: { intent?: string; deadline?: MonoDeadline }): Promise<ExpandedQuery[]> {
+  const expired = () => opts?.deadline !== undefined && isExpired(opts.deadline);
+  const fallback = (): ExpandedQuery[] => expansionFallback(query)
+    .filter(r => r.text !== query)   // expansions-only per the ExpandedQuery contract
+    .map(r => ({ type: r.type, query: r.text }));
+  const llm: Pick<LLM, "expandQuery" | "expansionLanes"> = getDefaultLlamaCpp();
+
+  // An injected LLM that names no backends: nothing to cache its expansions under.
+  if (typeof llm.expansionLanes !== "function") {
+    return expired() ? fallback() : usableExpansion(await llm.expandQuery(query, opts), query) ?? fallback();
   }
 
-  const expanded: ExpandedQuery[] = cleaned.map(r => ({ type: r.type, query: r.text }));
-  // Post-cancellation write guard (codex turn-24 finding 3): a result that
-  // lands AT or PAST the deadline is returned but never cached — the caller
-  // has already moved on, and in the eval a late write would mutate
-  // llm_cache after rep cleanup or the freeze leak audit.
-  if (opts?.deadline !== undefined && isExpired(opts.deadline)) {
+  const keyUnder = (namespace: string) => expandQueryCacheKey(query, namespace, opts?.intent);
+  const lanes = llm.expansionLanes({ deadline: opts?.deadline });
+  for (const [i, lane] of lanes.entries()) {
+    const namespace = await lane.namespace();
+    const cacheKey = keyUnder(namespace);
+    const cached = cachedExpansion(db, cacheKey);
+    if (cached) return cached;
+    // Used if this backend does not answer: the last it wrote under these settings, else what a later backend wrote.
+    const declaredKey = keyUnder(await lane.namespace({ declared: true }));
+    let spare = declaredKey === cacheKey ? null : cachedExpansion(db, declaredKey);
+    for (const later of lanes.slice(i + 1)) spare ??= cachedExpansion(db, keyUnder(await later.namespace()));
+    const results = expired() ? null : await lane.generate(query, { ...opts, spare: spare !== null });   // no LLM call past the deadline
+    const expanded = results && usableExpansion(results, query);
+    if (!expanded) {
+      if (spare) return spare;
+      if (results === null) continue;
+      return fallback();
+    }
+    // Returned but not cached: when the server was given another model since its identity was read (the row would carry the
+    // wrong name), and at or past the deadline (the caller has moved on, and in the eval a late write would change llm_cache
+    // after its cleanup or the freeze audit). The clock is read last, with nothing awaited between it and the write.
+    if (await lane.namespace({ fresh: true }) !== namespace || expired()) return expanded;
+    // Under the declared identity too: a caller with a deadline reads that one, and so does anyone while the server is away.
+    for (const key of new Set([cacheKey, declaredKey])) setCachedResult(db, key, JSON.stringify(expanded));
     return expanded;
   }
-  setCachedResult(db, cacheKey, JSON.stringify(expanded));
-  return expanded;
+  return fallback();
 }
 
 // =============================================================================

@@ -299,6 +299,24 @@ export function isJunkExpansion(text: string): boolean {
   return EXPANSION_JUNK_PATTERNS.some(re => re.test(t));
 }
 
+/** English words that name nothing: articles, pronouns, prepositions, auxiliaries, question words. */
+const FUNCTION_WORDS = new Set((
+  "a an the and or but if of for to in on at by with from as into about is are was were be been am do does did done can could " +
+  "should would will may might must have has had i we you it he she they me my our your its his her their this that these those " +
+  "what which who whom whose when where why how there here not no so than then too very just also"
+).split(" "));
+
+/**
+ * True for a keyword line without a content word ("what is the", "How can I" cut short). Keyword search matches each word as
+ * a prefix, so such a line returns a full list of unrelated documents. Only plain lower-case text counts, with a capital
+ * allowed at the start of a longer line: "Go", "IT", "C++", "42" and "The Who" can all be what somebody looks for.
+ */
+export function isContentlessKeywordLine(text: string): boolean {
+  const words = text.split(/[\s?]+/).filter(Boolean);
+  const plain = words.length > 1 ? /^[A-Z]?[a-z\s?]+$/ : /^[a-z\s?]+$/;
+  return words.length > 0 && plain.test(text) && words.every(w => FUNCTION_WORDS.has(w.toLowerCase()));
+}
+
 /**
  * Strip stray Qwen3 `/no_think` / `/think` control tokens the model sometimes
  * echoes mid-line (generateRemote appends ` /no_think`, and the finetune can copy
@@ -313,7 +331,7 @@ function stripControlTokens(text: string): string {
 
 /**
  * Shared guard for query-expansion output. Drops empty / template-residue /
- * think-tag lines and de-duplicates by (type, text). Used by BOTH the llm.ts
+ * think-tag lines and keyword lines without a content word, and de-duplicates by (type, text). Used by BOTH the llm.ts
  * parsers and the store.ts wrapper (defense-in-depth across every provider).
  * Does NOT inject a fallback — callers decide what to do with an empty result,
  * and does NOT require the original query terms to appear (that would reject
@@ -325,12 +343,27 @@ export function sanitizeExpandedQueries(items: Queryable[]): Queryable[] {
   for (const q of items) {
     const text = stripControlTokens(q.text);
     if (isJunkExpansion(text)) continue;
+    if (q.type === "lex" && isContentlessKeywordLine(text)) continue;
     const key = `${q.type}:${text}`;
     if (seen.has(key)) continue;
     seen.add(key);
     out.push({ type: q.type, text });
   }
   return out;
+}
+
+/** The usable `type: text` lines of an expansion reply: known types, sanitized, without lex lines when not asked for. */
+function parseExpansionReply(reply: string, includeLexical: boolean): Queryable[] {
+  const parsed: Queryable[] = [];
+  for (const line of reply.trim().split("\n")) {
+    const colonIdx = line.indexOf(":");
+    if (colonIdx === -1) continue;
+    const type = line.slice(0, colonIdx).trim();
+    if (type !== 'lex' && type !== 'vec' && type !== 'hyde') continue;
+    parsed.push({ type, text: line.slice(colonIdx + 1).trim() });
+  }
+  const cleaned = sanitizeExpandedQueries(parsed);
+  return includeLexical ? cleaned : cleaned.filter(q => q.type !== 'lex');
 }
 
 /**
@@ -355,9 +388,11 @@ export function expansionFallback(query: string, includeLexical: boolean = true)
  * default (lexical-included) fallback, which is what the store always requests.
  */
 export function isFallbackExpansion(items: Queryable[], query: string): boolean {
-  const fb = expansionFallback(query);
-  return items.length === fb.length
-    && items.every((q, i) => q.type === fb[i]!.type && q.text === fb[i]!.text);
+  // Both as sanitizing leaves them: a query without a content word loses its keyword line.
+  const fb = sanitizeExpandedQueries(expansionFallback(query));
+  const got = sanitizeExpandedQueries(items);
+  return got.length === fb.length
+    && got.every((q, i) => q.type === fb[i]!.type && q.text === fb[i]!.text);
 }
 
 /**
@@ -456,6 +491,30 @@ export function parseEmbedEnvelope(
 // =============================================================================
 
 /**
+ * One backend a query expansion can come from. Each has a cache namespace of its own, so an expansion is only ever read
+ * back under the model that wrote it: the in-process fallback never fills the server's namespace, and a changed model
+ * behind the same URL starts a new one.
+ */
+export interface ExpansionLane {
+  /**
+   * What the expansions of this backend are cached under. Loads no model. A caller with a deadline gets the DECLARED
+   * identity (server root, requested model, `CLAWMEM_LLM_PROVIDER_ID`) and no network request; others also get what the
+   * server says it serves, read at most once per 10 minutes; when it does not say, or is away, the declared identity. `fresh` reads it again; `declared` gives the declared identity
+   * to any caller.
+   */
+  namespace(options?: { fresh?: boolean; declared?: boolean }): Promise<string>;
+  /**
+   * One generation on this backend. `null`: it could not be asked (in cooldown, a transport failure, or in-process
+   * inference under a deadline), so the next lane is tried. `[]`: it was asked and gave nothing usable. `spare`: the
+   * caller holds another backend's expansion, so a server that does not answer is not waited for as long.
+   */
+  generate(query: string, options?: ExpansionOptions & { spare?: boolean }): Promise<Queryable[] | null>;
+}
+
+/** `intent`: what the caller means by the query. It is part of the prompt, and a short or ambiguous query needs it. */
+export type ExpansionOptions = { context?: string; includeLexical?: boolean; intent?: string; deadline?: MonoDeadline };
+
+/**
  * Abstract LLM interface - implement this for different backends
  */
 export interface LLM {
@@ -482,7 +541,13 @@ export interface LLM {
    * finding 1: the concrete class carried the option; the interface must
    * expose the contract to typed consumers).
    */
-  expandQuery(query: string, options?: { context?: string, includeLexical?: boolean, intent?: string, deadline?: MonoDeadline }): Promise<Queryable[]>;
+  expandQuery(query: string, options?: ExpansionOptions): Promise<Queryable[]>;
+
+  /**
+   * The backends `expandQuery` can use, in the order it asks them. Optional: an LLM without it has no identity to cache
+   * under, so its expansions are used and never cached.
+   */
+  expansionLanes?(options?: { deadline?: MonoDeadline }): ExpansionLane[];
 
   /**
    * Rerank documents by relevance to a query
@@ -800,6 +865,9 @@ export class LlamaCpp implements LLM {
   private static readonly OVERSIZE_EXEMPTION_TTL_MS = 10 * 60_000;
   private static readonly AUX_REQUEST_MAX_MS = 2_000;
   private static readonly CAPACITY_CACHE_MS = 10 * 60_000;
+  /** How long an expansion waits for the LLM server: at most, and when another backend's expansion is at hand. */
+  private static readonly EXPANSION_MAX_MS = 60_000;
+  private static readonly EXPANSION_SPARE_MS = 10_000;
   private static readonly ASSUMED_CONTEXT_TOKENS = 4096;
   /** The context the in-process fallback creates for a fitted call (min with the model's own training context). */
   private static readonly LOCAL_FIT_CONTEXT_TOKENS = 8192;
@@ -1790,7 +1858,7 @@ export class LlamaCpp implements LLM {
         ...(data.choices[0]?.message?.refusal ? { finish: "refusal" } : data.choices[0]?.finish_reason ? { finish: data.choices[0].finish_reason } : {}),
       };
     } catch (error) {
-      if (this.isAbortError(error)) {
+      if (this.isAbortError(error) || signal?.aborted) {
         // User/caller cancelled — don't cache as "down"
         return null;
       }
@@ -2295,7 +2363,15 @@ export class LlamaCpp implements LLM {
     }
   }
 
-  private async expandQueryRemote(query: string, includeLexical: boolean, context?: string, intent?: string, signal?: AbortSignal): Promise<Queryable[]> {
+  /** The remote lane's generation (contract: `ExpansionLane.generate`). */
+  private async expandOnRemote(query: string, options: ExpansionOptions & { spare?: boolean }): Promise<Queryable[] | null> {
+    const { context, intent, deadline } = options;
+    const limit = deadlineAfter(monoNow(), duration(options.spare ? LlamaCpp.EXPANSION_SPARE_MS : LlamaCpp.EXPANSION_MAX_MS));
+    // A deadline gives the request a REAL abort: an abandoned race does not stop the transport, and the pending work would
+    // hold a hook PROCESS alive past its budget. A deadline that has passed sends nothing.
+    const signal = timeoutSignal(deadline !== undefined ? earliest(deadline, limit) : limit);
+    if (signal === null) return [];
+    if (this.isRemoteLlmDown()) return null;
     // QMD-faithful terse prompt. The qmd-query-expansion-1.7B finetune was trained
     // on "/no_think Expand this search query: X" (cf. QMD src/llm.ts:1467). The prior
     // verbose prose prompt was out-of-distribution: the model echoed the template
@@ -2306,26 +2382,11 @@ export class LlamaCpp implements LLM {
     if (context) prompt += `\nContext: ${context}`;
 
     const result = await this.generateRemote(prompt, 500, 0.7, signal);
-    if (!result?.text) {
-      return expansionFallback(query, includeLexical);
-    }
-
-    const lines = result.text.trim().split("\n");
-    const parsed: Queryable[] = lines.map(line => {
-      const colonIdx = line.indexOf(":");
-      if (colonIdx === -1) return null;
-      const type = line.slice(0, colonIdx).trim();
-      if (type !== 'lex' && type !== 'vec' && type !== 'hyde') return null;
-      const text = line.slice(colonIdx + 1).trim();
-      if (!text) return null;
-      return { type: type as QueryType, text };
-    }).filter((q): q is Queryable => q !== null);
-
-    // Drop template residue / <think> leaks / dups, then scope to requested types.
-    const cleaned = sanitizeExpandedQueries(parsed);
-    const scoped = includeLexical ? cleaned : cleaned.filter(q => q.type !== 'lex');
-    if (scoped.length === 0) return expansionFallback(query, includeLexical);
-    return scoped;
+    // No reply. Out of time is final, whatever another call has found out meanwhile: no in-process inference on top. A
+    // transport failure (or a streak of HTTP errors) put the server into its cooldown, so another backend may answer. A
+    // single HTTP error did not, and is an answer without content.
+    if (!result) return !signal.aborted && this.isRemoteLlmDown() ? null : [];
+    return parseExpansionReply(result.text, options.includeLexical ?? true);
   }
 
   async modelExists(modelUri: string): Promise<ModelInfo> {
@@ -2347,42 +2408,74 @@ export class LlamaCpp implements LLM {
   // High-level abstractions
   // ==========================================================================
 
-  async expandQuery(query: string, options: { context?: string, includeLexical?: boolean, intent?: string, deadline?: MonoDeadline } = {}): Promise<Queryable[]> {
-    const includeLexical = options.includeLexical ?? true;
-    const context = options.context;
-    const intent = options.intent;
-    // BUILD-3a (codex turn-24 finding 3): a deadline-carrying caller (the
-    // context-surfacing hook) gets a REAL abort on the remote fetch — an
-    // abandoned race does not stop the transport, and the pending work
-    // holds the hook PROCESS alive past its budget (the host waits on the
-    // process, not the handler's return). O1: the signal is bounded by the
-    // monotonic remainder; an already-passed deadline skips the remote call
-    // outright (the typed fallback) instead of starting a fetch to abort it.
-    const deadline = options.deadline;
-    const expandSignal = deadline !== undefined ? timeoutSignal(deadline) : undefined;
-    if (deadline !== undefined && expandSignal === null) return expansionFallback(query, includeLexical);
-
-    // Remote LLM path — no grammar constraint, parse output instead
-    if (this.remoteLlmUrl && !this.isRemoteLlmDown()) {
-      const result = await this.expandQueryRemote(query, includeLexical, context, intent, expandSignal ?? undefined);
-      // Check if transport failure set cooldown during this call
-      if (!this.isRemoteLlmDown()) return result;
-      // Transport failure — fall through to local grammar path
+  async expandQuery(query: string, options: ExpansionOptions = {}): Promise<Queryable[]> {
+    const fallback = () => expansionFallback(query, options.includeLexical ?? true);
+    for (const lane of this.expansionLanes(options)) {
+      const queries = await lane.generate(query, options);
+      if (queries !== null) return queries.length > 0 ? queries : fallback();
     }
+    return fallback();
+  }
 
-    // A deadline-carrying caller must NEVER start unabortable local
-    // inference (codex turn-24 finding 3 — structural, not launcher-
-    // dependent): return the typed passthrough set instead.
-    if (deadline !== undefined) {
-      return expansionFallback(query, includeLexical);
+  /**
+   * The configured server first, in its cooldown too (what it wrote before can still be read), then the in-process model.
+   * With a server configured and `CLAWMEM_NO_LOCAL_MODELS=true` there is no in-process lane.
+   */
+  expansionLanes(options: { deadline?: MonoDeadline } = {}): ExpansionLane[] {
+    const lanes: ExpansionLane[] = [];
+    const declared = (...parts: unknown[]) => JSON.stringify([...parts, process.env.CLAWMEM_LLM_PROVIDER_ID?.trim() ?? ""]);
+    if (this.remoteLlmUrl) {
+      const root = remoteLlmRoot(this.remoteLlmUrl);
+      // All that decides which model answers and how: the exact address (a gateway can route by path), the requested model, the
+      // account (hashed; a gateway can route by key) and the two settings that change the request.
+      const identity = declared("remote", buildRemoteChatCompletionsUrl(this.remoteLlmUrl), this.remoteLlmModel,
+        this.remoteLlmApiKey ? sha256Hex(this.remoteLlmApiKey) : "", this.remoteLlmReasoningEffort, this.remoteLlmNoThink);
+      lanes.push({
+        namespace: async ({ fresh = false, declared: byName = false } = {}) => {
+          const served = byName || options.deadline !== undefined ? null : await this.servedLlm(root, fresh);
+          return served === null ? identity : `${identity}\u0000${served}`;
+        },
+        generate: (query, generation = {}) => this.expandOnRemote(query, generation),
+      });
     }
+    if (!this.remoteLlmUrl || process.env.CLAWMEM_NO_LOCAL_MODELS !== "true") {
+      const identity = declared("local", this.generateModelUri);
+      lanes.push({
+        namespace: async () => identity,
+        // In-process inference cannot be aborted, so a caller with a deadline never starts it: structural, not launcher-dependent.
+        generate: async (query, generation = {}) => generation.deadline !== undefined ? null : this.expandInProcess(query, generation),
+      });
+    }
+    return lanes;
+  }
 
-    // Remote is in cooldown (pre-existing or just set) — fall through to local
-    if (this.remoteLlmUrl && this.isRemoteLlmDown()) {
-      if (process.env.CLAWMEM_NO_LOCAL_MODELS === "true") {
-        // Can't fall back to local inference — return the typed passthrough set
-        return expansionFallback(query, includeLexical);
-      }
+  /**
+   * The fingerprint of what the LLM server serves (model path, chat template, build; from `/props`), or null when it does
+   * not say or is in its cooldown. Kept for CAPACITY_CACHE_MS. Lookups that come while it is being read share that reading.
+   */
+  private async servedLlm(root: string, fresh: boolean): Promise<string | null> {
+    const known = this.servedLlmSeen;
+    const down = this.isRemoteLlmDown();
+    const now = epochMs(epochNow());
+    if (!fresh && known && now - known.at < LlamaCpp.CAPACITY_CACHE_MS) return known.fingerprint;
+    if (down) return null;
+    if (!fresh && this.servedLlmReading) return this.servedLlmReading;
+    const reading = this.fetchProps(root, deadlineAfter(monoNow(), duration(LlamaCpp.AUX_REQUEST_MAX_MS))).then(props => props?.fingerprint ?? null);
+    this.servedLlmReading = reading;
+    const fingerprint = await reading;   // fetchProps does not throw
+    if (this.servedLlmReading === reading) {   // the newest reading wins
+      this.servedLlmReading = null;
+      this.servedLlmSeen = { fingerprint, at: epochMs(epochNow()) };
+    }
+    return fingerprint;
+  }
+  private servedLlmReading: Promise<string | null> | null = null;
+  private servedLlmSeen: { fingerprint: string | null; at: number } | null = null;
+
+  /** The in-process lane's generation (contract: `ExpansionLane.generate`). A model that cannot be loaded throws. */
+  private async expandInProcess(query: string, options: ExpansionOptions): Promise<Queryable[]> {
+    const { context, intent, includeLexical = true } = options;
+    if (this.remoteLlmUrl) {
       this.noteRemoteFallback(
         "llm",
         this.isLoopbackUrl(this.remoteLlmUrl)
@@ -2448,35 +2541,19 @@ Final Output:`;
 
     // Create fresh context for each call
     const genContext = await this.generateModel!.createContext();
-    const sequence = genContext.getSequence();
-    const { LlamaChatSession } = await getNodeLlamaCpp();
-    const session = new LlamaChatSession({ contextSequence: sequence });
 
     try {
-      const result = await session.prompt(prompt, {
+      const session = await this.localChatSession(genContext);
+      const { responseText } = await session.promptWithMeta(prompt, {
         grammar,
         maxTokens: 1000,
         temperature: 1,
       });
 
-      const lines = result.trim().split("\n");
-      const parsed: Queryable[] = lines.map(line => {
-        const colonIdx = line.indexOf(":");
-        if (colonIdx === -1) return null;
-        const type = line.slice(0, colonIdx).trim();
-        if (type !== 'lex' && type !== 'vec' && type !== 'hyde') return null;
-        const text = line.slice(colonIdx + 1).trim();
-        return { type: type as QueryType, text };
-      }).filter((q): q is Queryable => q !== null);
-
-      // Same guard as the remote path — drop residue/dups, scope to requested types.
-      const cleaned = sanitizeExpandedQueries(parsed);
-      const scoped = includeLexical ? cleaned : cleaned.filter(q => q.type !== 'lex');
-      if (scoped.length === 0) return expansionFallback(query, includeLexical);
-      return scoped;
+      return parseExpansionReply(responseText, includeLexical);
     } catch (error) {
       console.error("Structured query expansion failed:", error);
-      return expansionFallback(query, includeLexical);
+      return [];
     } finally {
       await genContext.dispose();
     }

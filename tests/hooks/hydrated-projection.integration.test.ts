@@ -25,7 +25,7 @@ import { contextSurfacing } from "../../src/hooks/context-surfacing.ts";
 import { newSurfacingTrace, type SurfacingTrace } from "../../src/eval/hook-trace.ts";
 import { seedDocuments } from "../helpers/test-store.ts";
 import {
-  createStore, DEFAULT_EMBED_MODEL, DEFAULT_QUERY_MODEL, extractSnippet, hydrateVecResults,
+  createStore, DEFAULT_EMBED_MODEL, extractSnippet, hydrateVecResults,
   projectVecResults, expandQueryCacheKey, setCachedResult, type Store,
 } from "../../src/store.ts";
 import { sanitizeSnippet } from "../../src/promptguard.ts";
@@ -34,9 +34,11 @@ import { docGateTokens } from "../../src/hooks/gate-tokens.ts";
 import { HYDRATED_MAX_SOURCE_BODY_BYTES, HYDRATED_SNIPPET_LENS, HYDRATED_RERANK_TEXT_LEN, HYDRATED_GATE_TEXT_LEN } from "../../src/vector-protocol.ts";
 import { startVectorDaemon, type VectorDaemonHandle } from "../../src/vector-daemon.ts";
 import { clearConfigCache } from "../../src/config.ts";
-import { setDefaultLlamaCpp } from "../../src/llm.ts";
+import { getDefaultLlamaCpp, setDefaultLlamaCpp } from "../../src/llm.ts";
+import { deadlineAfter, duration, monoNow } from "../../src/clock.ts";
 
 const PROMPT = "Explain the OAuth refresh token rotation decision we made for the auth service";
+const FROZEN_VARIANT = "credential vault escrow amanuensis policy";
 const FOLLOWUP = "Can you explain that rationale in a bit more depth please";
 const PRIOR_TEXTS = [
   "What did we settle on for credential vault escrow amanuensis handling",
@@ -90,7 +92,7 @@ describe("hydrated projection — cross-topology equivalence (codex #28 t83–t8
   const saved: Record<string, string | undefined> = {};
   let seqCounter = 0;
 
-  beforeAll(() => {
+  beforeAll(async () => {
     scratch = mkdtempSync(join(tmpdir(), "clawmem-hydra-"));
     for (const k of ENV_KEYS) saved[k] = process.env[k];
     // Private socket namespace + deterministic inference topology.
@@ -128,9 +130,12 @@ describe("hydrated projection — cross-topology equivalence (codex #28 t83–t8
       store.insertEmbedding(row.hash, 0, 0, vec, DEFAULT_EMBED_MODEL, new Date().toISOString());
     }
     // t87 F4 deep fixture: a FORGED frozen expansion — the deep leg's retrieval
-    // query is this variant text (section-2 vocabulary), NOT the prompt.
-    setCachedResult(store.db, expandQueryCacheKey(PROMPT, DEFAULT_QUERY_MODEL, undefined), JSON.stringify([
-      { type: "vec", query: "credential vault escrow amanuensis policy" },
+    // query is this variant text (section-2 vocabulary), NOT the prompt. The hook
+    // has a deadline, so the row is keyed by the server's DECLARED identity.
+    setDefaultLlamaCpp(null);
+    const [lane] = getDefaultLlamaCpp().expansionLanes({ deadline: deadlineAfter(monoNow(), duration(1000)) });
+    setCachedResult(store.db, expandQueryCacheKey(PROMPT, await lane!.namespace()), JSON.stringify([
+      { type: "vec", query: FROZEN_VARIANT },
     ]));
   });
 
@@ -262,6 +267,8 @@ describe("hydrated projection — cross-topology equivalence (codex #28 t83–t8
     // were daemon-projected in arm B (t82 S1 deep coverage + mutation-lock).
     const deepB = (b.trace.vectorLegs ?? []).filter(l => l.leg === "deep");
     expect(deepB).toEqual([{ leg: "deep", path: "ok", protocol: "hydrated-v1" }]);
+    // …with exactly the seeded variant: a fallback expansion would also run a deep leg.
+    for (const arm of [a, b]) expect(arm.trace.expansion?.variants.map(v => v.query)).toEqual([FROZEN_VARIANT]);
     const deepDl = (b.trace.vectorLegDeadlines ?? []).filter(d => d.leg === "deep");
     expect(deepDl.length).toBe(1);
     expect(deepDl[0]!.budget_ms).toBeGreaterThan(0);

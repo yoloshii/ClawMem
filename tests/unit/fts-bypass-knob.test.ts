@@ -27,17 +27,23 @@ const TEST_DB = "/tmp/clawmem-fts-bypass-knob-test.sqlite";
 const REPO_ROOT = new URL("../..", import.meta.url).pathname;
 
 let expandCalls = 0;
+const expandedWith: unknown[] = [];
+// Valid, non-echo, non-fallback-shaped variants — survives sanitization and CACHES.
+const variantsOf = (q: string) => [
+  { type: "lex", text: `${q} alternate` },
+  { type: "vec", text: "related concept probe" },
+];
 const fakeLlm = {
   embed: async (text: string) => ({ embedding: new Float32Array([0.1, 0.2, 0.3, 0.4]), model: "knob-fake" }),
   query: async () => null,
   expandQuery: async (q: string) => {
     expandCalls++;
-    // Valid, non-echo, non-fallback-shaped variants — survives sanitization and CACHES.
-    return [
-      { type: "lex", text: `${q} alternate` },
-      { type: "vec", text: "related concept probe" },
-    ];
+    return variantsOf(q);
   },
+  expansionLanes: () => [{
+    namespace: async () => "knob-fake",
+    generate: async (...args: [string, unknown?]) => { expandCalls++; expandedWith.push(args); return variantsOf(args[0]); },
+  }],
 } as any;
 
 let client: Client;
@@ -104,15 +110,16 @@ describe("ftsBypassEnabled — env parsing", () => {
 describe("expandQueryCacheKey — freeze-protocol round-trip", () => {
   it("a successful expansion is cached at exactly the exported key; intent varies the key", async () => {
     const q = "solmarine cadence";
-    const before = seedStore.db.prepare(`SELECT result FROM llm_cache WHERE hash = ?`).get(expandQueryCacheKey(q));
+    const before = seedStore.db.prepare(`SELECT result FROM llm_cache WHERE hash = ?`).get(expandQueryCacheKey(q, "knob-fake"));
     expect(before).toBeNull();
     const variants = await seedStore.expandQuery(q);
     expect(variants.length).toBe(2);
-    const row = seedStore.db.prepare(`SELECT result FROM llm_cache WHERE hash = ?`).get(expandQueryCacheKey(q)) as { result: string } | null;
+    const row = seedStore.db.prepare(`SELECT result FROM llm_cache WHERE hash = ?`).get(expandQueryCacheKey(q, "knob-fake")) as { result: string } | null;
     expect(row).not.toBeNull();
     expect(JSON.parse(row!.result)).toEqual(variants);
-    expect(expandQueryCacheKey(q)).not.toBe(expandQueryCacheKey(q, undefined, "some intent"));
-    expect(expandQueryCacheKey(q)).not.toBe(expandQueryCacheKey("other query"));
+    expect(expandQueryCacheKey(q, "knob-fake")).not.toBe(expandQueryCacheKey(q, "knob-fake", "some intent"));
+    expect(expandQueryCacheKey(q, "knob-fake")).not.toBe(expandQueryCacheKey("other query", "knob-fake"));
+    expect(expandQueryCacheKey(q, "knob-fake")).not.toBe(expandQueryCacheKey(q, "another model"));
   });
 });
 
@@ -137,6 +144,19 @@ describe("MCP query pipeline — knob forces the expansion path", () => {
     delete process.env.CLAWMEM_DISABLE_FTS_BYPASS;
     await call({ query: "zanzibar protocol", compact: true });
     expect(expandCalls).toBe(base + 1); // bypass fires again — no new expansion
+  });
+
+  it("an intent turns the bypass off, reaches the expansion, and has a cached expansion of its own", async () => {
+    delete process.env.CLAWMEM_DISABLE_FTS_BYPASS;
+    seedStore.db.exec("DELETE FROM llm_cache");
+    const base = expandCalls;
+    await call({ query: "zanzibar protocol", intent: "network handshakes", compact: true });
+    expect(expandCalls).toBe(base + 1);
+    expect(expandedWith.at(-1)).toEqual(["zanzibar protocol", { intent: "network handshakes", spare: false }]);
+    await call({ query: "zanzibar protocol", intent: "network handshakes", compact: true });
+    expect(expandCalls).toBe(base + 1);
+    await call({ query: "zanzibar protocol", intent: "island history", compact: true });
+    expect(expandCalls).toBe(base + 2);
   });
 });
 

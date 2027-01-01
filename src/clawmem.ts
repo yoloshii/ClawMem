@@ -23,7 +23,6 @@ import {
   type SearchResult,
   type ExpandedQuery,
   DEFAULT_EMBED_MODEL,
-  DEFAULT_QUERY_MODEL,
   DEFAULT_RERANK_MODEL,
   DEFAULT_GLOB,
   extractSnippet,
@@ -1536,7 +1535,7 @@ async function cmdQuery(args: string[]) {
   let expandedQueries: ExpandedQuery[] = [];
   if (!strongSignal) {
     try {
-      expandedQueries = await s.expandQuery(query, DEFAULT_QUERY_MODEL);
+      expandedQueries = await s.expandQuery(query);
     } catch {
       // Fallback: no expansion
     }

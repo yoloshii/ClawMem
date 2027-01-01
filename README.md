@@ -812,6 +812,7 @@ A surfaced note gets `access_count + 1` when a turn it was injected into names i
 | `CLAWMEM_LLM_URL` | `http://localhost:8089` | LLM server URL for intent/query/A-MEM and the Stop hooks' observer. Without it, falls to `node-llama-cpp` (if allowed). |
 | `CLAWMEM_LLM_API_KEY` | (none) | Bearer token for an authenticated remote LLM endpoint. Independent of the embed and rerank keys. |
 | `CLAWMEM_LLM_MODEL` | `qwen3` | Model name sent to the configured LLM endpoint. Override this for OpenAI-compatible proxies such as `gpt-5.4-mini`. |
+| `CLAWMEM_LLM_PROVIDER_ID` | (none) | **v0.50.0.** Your own name for the model behind `CLAWMEM_LLM_URL`. Change it with the model: cached query expansions are kept per value. [Details](docs/reference/configuration.md). |
 | `CLAWMEM_LLM_REASONING_EFFORT` | (none) | Optional top-level `reasoning_effort` field for Chat Completions endpoints that support it (for example OpenAI reasoning models). Leave unset for llama-server/vLLM unless your serving stack explicitly accepts that field. |
 | `CLAWMEM_LLM_NO_THINK` | `true` | Append `/no_think` to remote LLM prompts. Set to `false` for standard OpenAI models and other endpoints that reject or treat the Qwen-style suffix as literal prompt text. |
 | `CLAWMEM_LLM_CONTEXT_TOKENS` | (none) | **v0.41.2.** The LLM server's context per request, in tokens, for a server without llama.cpp's `/props` (cloud gateways, vLLM, Ollama). The Stop hooks' observer and summary fit their prompts to it. With `/props` the server's own number wins; with neither, 4096 is assumed. |

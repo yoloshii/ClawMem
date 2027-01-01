@@ -27,7 +27,6 @@ import {
   extractIntentTerms,
   INTENT_CHUNK_WEIGHT,
   DEFAULT_EMBED_MODEL,
-  DEFAULT_QUERY_MODEL,
   DEFAULT_RERANK_MODEL,
   DEFAULT_MULTI_GET_MAX_BYTES,
   rethrowIfFatalVectorError,
@@ -811,7 +810,7 @@ This is the recommended entry point for ALL memory queries.`,
       // original → BOTH FTS + vector (2× RRF anchor), lex → FTS only, vec/hyde → vector only.
       const expanded = hasStrongSignal
         ? []
-        : await store.expandQuery(query, DEFAULT_QUERY_MODEL, intent);
+        : await store.expandQuery(query, { intent });
 
       // Original query — both backends, pushed FIRST so the positional 2× weight
       // below lands on exactly the original's lists.

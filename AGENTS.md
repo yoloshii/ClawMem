@@ -20,6 +20,7 @@ Three services — **embedding**, **LLM** (query expansion / intent / A-MEM / St
 - **A squatted port answers HTTP but serves nothing** — an unrelated service on 8088/8089 used to disable enrichment silently forever. Since v0.37.0 persistent HTTP errors trip the 60s cooldown (405/501 instantly, other non-2xx after 3 consecutive) so the fallback engages, and `clawmem doctor` shape-probes `CLAWMEM_LLM_URL` with a real completion.
 - `-ub` must equal `-b` for embedding/reranking (non-causal attention) or `llama-server` asserts.
 - A model other than EmbeddingGemma usually wants its own prompt format: `CLAWMEM_EMBED_FORMAT=qwen3|plain` (v0.47.0), the same in every process, then `clawmem embed --force`.
+- Another LLM behind the same `CLAWMEM_LLM_URL`: cached query expansions follow by themselves in `query` when the server has llama.cpp's `/props`. The prompt hook does not check: change `CLAWMEM_LLM_PROVIDER_ID` with the model (v0.50.0).
 - Changing embedding dimensions → `clawmem embed --force` (full re-embed).
 - Changing the embedding **model** (even at the same dimension) → `clawmem embed --force`; querying otherwise now throws `VecReadModelMismatchError` instead of serving cosine-meaningless results (v0.18.0).
 - `CLAWMEM_NO_LOCAL_MODELS=true` to fail fast instead of silent CPU fallback.

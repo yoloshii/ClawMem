@@ -9,7 +9,7 @@
 import { cachedVectorHealth, healthFaultsFor } from "../vector-health-verdict.ts";
 import type { Store, SearchResult } from "../store.ts";
 import { notLegacyArtifactSql } from "../compaction-state.ts";
-import { DEFAULT_EMBED_MODEL, DEFAULT_QUERY_MODEL, DEFAULT_RERANK_MODEL, warnOnceOnVectorModelMismatch, extractSnippet, resolveStore, rerankTextHash, isProjectedVecResult } from "../store.ts";
+import { DEFAULT_EMBED_MODEL, DEFAULT_RERANK_MODEL, warnOnceOnVectorModelMismatch, extractSnippet, resolveStore, rerankTextHash, isProjectedVecResult } from "../store.ts";
 import { searchVecBounded } from "../vector-daemon.ts";
 import { getVaultPath, getActiveProfile, surfaceSecondaryVaults } from "../config.ts";
 import type { HookInput, HookOutput } from "../hooks.ts";
@@ -903,7 +903,7 @@ export async function contextSurfacing(
         // structurally disables local inference (codex turn-24 finding 3) —
         // the race alone abandons the promise but the pending work would
         // hold the hook PROCESS past its budget.
-        const expanded = await raceDeadline(store.expandQuery(prompt, DEFAULT_QUERY_MODEL, undefined /* t61 F60-1: session topic is presentation-only — never expansion intent */, { deadline: workDeadline }), workDeadline, () => new Error("expansion timeout"));
+        const expanded = await raceDeadline(store.expandQuery(prompt, { deadline: workDeadline } /* t61 F60-1: the session topic is presentation-only, never expansion intent */), workDeadline, () => new Error("expansion timeout"));
         if (trace) {
           trace.expansion = {
             attempted: true,

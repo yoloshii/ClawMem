@@ -64,6 +64,10 @@ Common issues when running ClawMem with hooks, MCP server, or OpenClaw plugin. O
 - On CPU-only systems (no Metal, no Vulkan), in-process inference is significantly slower and less reliable than a dedicated GPU server. Systems with GPU acceleration (Metal/Vulkan) handle these models well in-process.
 - Fix: Run llama-server on a GPU. Even a low-end NVIDIA card handles 1.7B models.
 
+**I changed the expansion model and still get the old model's expansions**
+- Through v0.49.0 cached expansions were stored without the model that wrote them, so a new model behind the same `CLAWMEM_LLM_URL` was only asked about new queries. Upgrade.
+- Since v0.50.0 `query` notices another model file, chat template or build on a llama.cpp server; a process that is already running can take up to 10 minutes. The prompt hook and servers without `/props` go by your settings: give `CLAWMEM_LLM_PROVIDER_ID` a new value in every process. → [what a cached expansion belongs to](internals/query-pipeline.md#what-a-cached-expansion-belongs-to)
+
 **Some documents never get embedded (stuck after multiple sweeps)**
 - A document is skipped only after **3 consecutive failed** embedding attempts (to prevent infinite retry loops). As of v0.11.0 the retry budget resets on a successful embed and whenever the document's content changes (new hash, via a DB trigger), so a doc that later succeeds — or is edited — gets a fresh budget and can never be permanently excluded by stale failures.
 - Force a full retry of everything with `clawmem embed --force` (resets all embed state). Check pending/synced/failed counts via the MCP `status` tool (`getEmbedStats`).
